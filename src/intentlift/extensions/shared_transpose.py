@@ -1,64 +1,44 @@
-"""Prove synchronized shared-memory transpose or a disjoint staged scan."""
+"""Prove synchronized, bounded shared-f32 tile copies and transposes."""
 import itertools
 import math
 import operator
 import re
 from intentlift.core.errors import require
 from ._cuda_ast import children, qual_type, unwrap, assignment
-from . import tail_pointwise
-from . import cuda
+from . import tail_pointwise, cuda
 
-OPS = {'+':operator.add, '-':operator.sub, '*':operator.mul, '%':operator.mod}
+OPS={'+':operator.add,'-':operator.sub,'*':operator.mul,'%':operator.mod}
 
 def walk(node):
-    if 'kind' not in node:
-        return
+    if 'kind' not in node:return
     yield node
-    for child in children(node):
-        yield from walk(child)
+    for ch in children(node):yield from walk(ch)
 
-def capture(parsed, context, registry):
-    # A preceding schedule-specific stage has already proved the complete
-    # storage and arithmetic contract.  Pass its logical program to the
-    # common emitter rather than interpreting its dynamic f16 staging as a
-    # statically allocated f32 transpose tile.
-    if 'staged_attention' in parsed:
-        return parsed['staged_attention']
-    fn, c = parsed['function'], parsed['contract']
-    body = next(x for x in children(fn) if x['kind']=='CompoundStmt')
-    statements = children(body)
-    shared = [x for x in walk(body) if x['kind']=='VarDecl' and
-              any(y['kind']=='CUDASharedAttr' for y in children(x))]
-    if not shared:
-        return tail_pointwise.capture(parsed, context, registry)
-    # Dispatch external shared storage only for the checked row-reduction
-    # structure; cuda.capture_row proves the two operand copies, shared bounds,
-    # barrier, every read provenance, and complete row ownership.
-    if (len(shared) == 1 and qual_type(shared[0]) == 'unsigned char[]'
-            and len(statements) == 7 and statements[3]['kind'] == 'ForStmt'
-            and statements[5]['kind'] == 'ForStmt'):
-        return cuda.capture(parsed, context, registry)
-    # External float spans can represent staged scans, not static transpose tiles.
-    # Reuse the checked scan capture: it proves both barriers, the exact
-    # CumSum2D call, bounds, coordinate identity, and disjoint block ownership.
-    if len(shared) == 1 and qual_type(shared[0]) == 'float[]' and len(statements) == 6:
-        return cuda.capture(parsed, context, registry)
+def capture(parsed,context,registry):
+    if 'staged_attention' in parsed:return parsed['staged_attention']
+    fn,c=parsed['function'],parsed['contract']
+    body=next(x for x in children(fn) if x['kind']=='CompoundStmt')
+    statements=children(body)
+    shared=[x for x in walk(body) if x['kind']=='VarDecl' and any(y['kind']=='CUDASharedAttr' for y in children(x))]
+    if not shared:return tail_pointwise.capture(parsed,context,registry)
+    if (len(shared)==1 and qual_type(shared[0])=='unsigned char[]' and len(statements)==7
+            and statements[3]['kind']=='ForStmt' and statements[5]['kind']=='ForStmt'):
+        return cuda.capture(parsed,context,registry)
+    if len(shared)==1 and qual_type(shared[0])=='float[]' and len(statements)==6:
+        return cuda.capture(parsed,context,registry)
     require(len(shared)==1 and re.fullmatch(r'float\[\d+\]\[\d+\]',qual_type(shared[0])),
             'expected one statically sized shared f32 tile')
-    tile = shared[0]
-    dims = tuple(map(int,re.findall(r'\[(\d+)\]',qual_type(tile))))
-    abi = c['parameters']; params=[p for p in children(fn) if p['kind']=='ParmVarDecl']
+    tile=shared[0]; dims=tuple(map(int,re.findall(r'\[(\d+)\]',qual_type(tile))))
+    abi=c['parameters'];params=[p for p in children(fn) if p['kind']=='ParmVarDecl']
     require(len(abi)==len(params)==2 and [p['mode'] for p in abi]==['output','input']
             and all(p['dtype']=='f32' and len(p['shape'])==2 and p['name']==d['name']
-                    for p,d in zip(abi,params))
+                    and all(type(v)==int and v>0 for v in p['shape']) for p,d in zip(abi,params))
             and all(qual_type(p).replace('const ','')=='float *' for p in params)
             and qual_type(params[1]).startswith('const '), 'unsupported tile parameter ABI')
-    rows,cols=abi[0]['shape']; nr,nc=abi[1]['shape']
-    require((rows,cols)==(nc,nr), 'tile views do not have transposed dimensions')
     grid,block=c['grid'],c['block']
-    require(all(type(v)==int and 0<v<=1024 for v in grid+block)
-            and grid[2]==block[2]==1 and math.prod(grid+block)<=200000 and c['shared_mem']==0,
-            'tile launch outside proof bounds')
+    require(len(grid)==len(block)==3 and all(type(v)==int and 0<v<=1024 for v in grid+block)
+            and grid[2]==block[2]==1 and math.prod(grid)*math.prod(block)<=200000
+            and c['shared_mem']==0,'tile launch outside proof bounds')
     ids={p['id']:i for i,p in enumerate(params)}
     def ref(node):
         node=unwrap(node)
@@ -71,7 +51,7 @@ def capture(parsed, context, registry):
                     node.get('castKind') in {'NoOp','LValueToRValue','IntegralCast'}),
                     'unsupported tile index conversion')
             return calc(children(node)[0],env)
-        if kind=='IntegerLiteral': return int(node['value'])
+        if kind=='IntegerLiteral':return int(node['value'])
         if kind=='DeclRefExpr':
             key=node['referencedDecl']['id']
             require(key in env,'tile index reads unknown local')
@@ -80,7 +60,7 @@ def capture(parsed, context, registry):
             names={x.get('referencedDecl',{}).get('name') for x in walk(node) if x['kind']=='DeclRefExpr'}
             members={x.get('name') for x in walk(node) if x['kind']=='MemberExpr'}
             require(len(names)==len(members)==1,'unsupported tile coordinate')
-            name=next(iter(names)); member=next(iter(members))
+            name=next(iter(names));member=next(iter(members))
             require(name in {'threadIdx','blockIdx'} and member in
                     {'__fetch_builtin_x','__fetch_builtin_y','__fetch_builtin_z'},'unsupported launch axis')
             return env[name]['xyz'.index(member[-1])]
@@ -96,17 +76,15 @@ def capture(parsed, context, registry):
         require(node['kind']=='ArraySubscriptExpr','tile copy must use array members')
         indices=[]
         while node['kind']=='ArraySubscriptExpr':
-            base,index=children(node)
-            indices.insert(0,calc(index,env))
-            node=unwrap(base)
+            base,index=children(node);indices.insert(0,calc(index,env));node=unwrap(base)
         ident=ref(node)
         if ident==tile['id']:
             require(len(indices)==2 and all(0<=i<d for i,d in zip(indices,dims)),
                     'shared tile index outside allocation')
             return ('tile',indices[0]*dims[1]+indices[1])
         require(ident in ids and len(indices)==1,'tile copy must use a parameter')
-        slot=ids[ident]; value=indices[0]
-        require(0<=value<math.prod(abi[slot]['shape']), 'tile global access outside view')
+        slot=ids[ident];value=indices[0]
+        require(0<=value<math.prod(abi[slot]['shape']),'tile global access outside view')
         return (slot,value)
     def loop(stmt,env):
         require(stmt['kind']=='ForStmt','expected tile copy loop')
@@ -126,6 +104,26 @@ def capture(parsed, context, registry):
         require(0<bound<=1024 and 0<stride<=bound and body['kind']=='CompoundStmt' and
                 len(children(body))==1,'tile loop not a bounded single copy')
         return iv['id'],range(0,bound,stride),children(body)[0]
+    def guarded(stmt,env):
+        if stmt['kind']!='IfStmt':return stmt
+        parts=children(stmt)
+        require(len(parts)==2,'tile guard requires a single then branch')
+        def predicate(node):
+            node=unwrap(node)
+            require(node['kind']=='BinaryOperator' and len(children(node))==2,
+                    'unsupported tile guard')
+            a,b=children(node);op=node['opcode']
+            if op=='&&':return predicate(a) and predicate(b)
+            require(op in {'<','<=','>','>=','==','!='},'unsupported tile guard comparison')
+            x,y=calc(a,env),calc(b,env)
+            return {'<':operator.lt,'<=':operator.le,'>':operator.gt,'>=':operator.ge,
+                    '==':operator.eq,'!=':operator.ne}[op](x,y)
+        if not predicate(parts[0]):return None
+        stmt=parts[1]
+        if stmt['kind']=='CompoundStmt':
+            require(len(children(stmt))==1,'tile guard body must be single copy')
+            stmt=children(stmt)[0]
+        return stmt
     positions=[i for i,s in enumerate(statements) if s['kind']=='ForStmt']
     require(len(positions)==2,'expected two shared tile copy loops')
     first,second=positions
@@ -133,49 +131,51 @@ def capture(parsed, context, registry):
     barrier=statements[first+1]
     require(barrier['kind'] in {'CallExpr','CXXMemberCallExpr'} and
             any(x.get('name')=='sync' or x.get('referencedDecl',{}).get('name')=='sync'
-                for x in walk(barrier)) and
-            not any(x['kind']=='ArraySubscriptExpr' for x in walk(barrier)),
+                for x in walk(barrier)) and not any(x['kind']=='ArraySubscriptExpr' for x in walk(barrier)),
             'tile copy must have a group sync barrier')
     def setup(env):
         for stmt in statements[:first]:
             if stmt['kind']=='DeclStmt':
                 for decl in children(stmt):
-                    if decl['id']==tile['id']: continue
+                    if decl['id']==tile['id']:continue
                     if qual_type(decl) in {'int','const int'}:
                         require(len(children(decl))==1,'uninitialized tile local')
                         env[decl['id']]=calc(children(decl)[0],env)
-                    else:
-                        require('thread_block' in qual_type(decl),'unexpected tile local')
+                    else:require('thread_block' in qual_type(decl),'unexpected tile local')
             else:
-                dst,value=assignment(stmt)
-                key=ref(dst)
+                dst,value=assignment(stmt);key=ref(dst)
                 require(key in env,'unknown tile reassignment')
                 env[key]=calc(value,env)
     owners={}
     for coord in itertools.product(*(range(x) for x in grid)):
-        staged={}; envs=[]
+        staged={};envs=[]
         for lane in itertools.product(*(range(x) for x in block)):
-            env={'blockIdx':coord,'threadIdx':lane}
-            setup(env); envs.append(env)
+            env={'blockIdx':coord,'threadIdx':lane};setup(env);envs.append(env)
             iv,values,stmt=loop(statements[first],env)
-            dst,src=assignment(stmt)
             for i in values:
-                e={**env,iv:i}; target,source=access(dst,e),access(src,e)
+                e={**env,iv:i};copy=guarded(stmt,e)
+                if copy is None:continue
+                dst,src=assignment(copy);target,source=access(dst,e),access(src,e)
                 require(target[0]=='tile' and source[0]==1 and target not in staged,
                         'tile staging conflicts or reads wrong parameter')
                 staged[target]=source
         for env in envs:
             iv,values,stmt=loop(statements[second],env)
-            dst,src=assignment(stmt)
             for i in values:
-                e={**env,iv:i}; target,source=access(dst,e),access(src,e)
+                e={**env,iv:i};copy=guarded(stmt,e)
+                if copy is None:continue
+                dst,src=assignment(copy);target,source=access(dst,e),access(src,e)
                 require(target[0]==0 and source in staged and target not in owners,
                         'tile output conflicts or reads uninitialized shared')
                 owners[target]=staged[source]
-    require(len(owners)==rows*cols and all(owners.get((0,k))==(1,(k%cols)*rows+k//cols)
-              for k in range(rows*cols)), 'staged tile does not exactly transpose input')
+    rows,cols=abi[0]['shape'];nr,nc=abi[1]['shape'];n=rows*cols
+    require(len(owners)==n,'tile stores must cover the whole output')
+    identity=(rows,cols)==(nr,nc) and all(owners.get((0,k))==(1,k) for k in range(n))
+    transposed=(rows,cols)==(nc,nr) and all(
+        owners.get((0,k))==(1,(k%cols)*rows+k//cols) for k in range(n))
+    require(identity or transposed,'tile provenance is neither copy nor transpose')
     return {'parameters':abi,'shape':(rows,cols),'store':0,
-            'expression':{'op':'read','slot':1,'axes':(1,0)}}
+            'expression':{'op':'read','slot':1,'axes':(0,1) if identity else (1,0)}}
 
 def register(registry):
     registry.stage('cuda.shared_transpose','cuda_ast','pointwise',capture)

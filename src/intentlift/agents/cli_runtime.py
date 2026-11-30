@@ -10,12 +10,12 @@ import time
 from .broker import ToolBroker
 from .config import binary, authenticated
 from ..core.errors import LiftError, require
-from ..core.sandbox import ROOT
+from ..core.sandbox import REFERENCE_PROJECTS, SOURCE_ROOT
 
 
 def python_path():
     # CLI homes are isolated; retain installed Python dependencies explicitly.
-    return os.pathsep.join(dict.fromkeys([str(ROOT / 'src'),
+    return os.pathsep.join(dict.fromkeys([str(SOURCE_ROOT),
         *[path for path in sys.path if path and 'site-packages' in Path(path).parts]]))
 
 
@@ -60,12 +60,9 @@ class CliBackend:
         command = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
                    '--tmpfs', str(Path('/tmp').resolve()), '--unshare-pid', '--cap-drop', 'ALL',
                    '--die-with-parent', '--new-session', '--clearenv']
-        for name in ('Intent', 'compilerinfra', 'CompilerInfra-lift'):
-            path = ROOT.parent / name
+        for path in REFERENCE_PROJECTS:
             if path.is_dir():
                 command += ['--tmpfs', str(path)]
-        if host.bench.root.is_dir():
-            command += ['--tmpfs', str(host.bench.root)]
         for path in dict.fromkeys((host.work.resolve(), broker.path.parent.resolve())):
             command += ['--ro-bind', str(path), str(path)]
         command += ['--bind', str(home), str(home), '--chdir', str(home)]

@@ -7,9 +7,8 @@ import sys
 import tempfile
 from .host import AgentHost, TOOLS, REPAIR_KINDS
 from .context import prepare_request
-from ..core.bench import Bench
 from ..core.errors import LiftError
-from ..core.sandbox import ROOT
+from ..validation.runtime import RuntimeValidator
 
 
 def dispatch_for(host):
@@ -37,8 +36,8 @@ def standalone():
     parser.add_argument('--dataset', required=True)
     parser.add_argument('--case', required=True)
     parser.add_argument('--tilelang-root', required=True)
-    parser.add_argument('--bench', default=str(ROOT.parent / 'lift-bench'))
-    parser.add_argument('--bench-python', default=sys.executable)
+    parser.add_argument('--bench', help=argparse.SUPPRESS)
+    parser.add_argument('--bench-python', help=argparse.SUPPRESS)
     parser.add_argument('--clang', default=shutil.which('clang++'))
     parser.add_argument('--cuda-path', default='/usr/local/cuda-12.8')
     parser.add_argument('--nvcc', default='/usr/local/cuda/bin/nvcc')
@@ -46,10 +45,11 @@ def standalone():
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory(prefix='intentlift-mcp-') as temporary:
-            bench = Bench(args.bench, args.bench_python, args.dataset, args.case,
-                          args.tilelang_root, args.nvcc, dsl_backend=args.dsl_backend)
-            host = AgentHost(prepare_request(bench, args.clang, args.cuda_path), bench, Path(temporary), backend='mcp')
-            initial = host.compile()
+            validator = RuntimeValidator(args.dataset, args.case, args.tilelang_root, args.nvcc, args.dsl_backend)
+            host = AgentHost(prepare_request(validator, args.clang, args.cuda_path), validator,
+                             Path(temporary), backend='mcp')
+            host.needs_repair = False
+            initial = host.validate()
             if not initial.get('ok') and initial.get('kind') not in REPAIR_KINDS:
                 raise LiftError(initial['kind'], initial.get('message', 'compiler unavailable'))
             host.needs_repair = not initial.get('ok')

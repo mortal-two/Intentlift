@@ -1,23 +1,23 @@
 # Intentlift
 
-成长性的 CUDA → IntentDSL 源码编译器。正常编译不调用模型；缺少能力或实际结果不一致时，具备固定先验知识的 Agent 修改功能组件、重新编译并调用独立 Bench。默认使用 API，也可显式选择 CLI、MiniSWE 或 MCP。通过后的通用能力长期保留。
+成长性的 CUDA → IntentDSL 源码编译器。编译完成后由 Intentlift 内置检验器执行原始 CUDA 和生成的 IntentDSL。缺少能力或生成结果不一致时，Agent 修改编译扩展，宿主重新编译、检验并接受通过的通用修改。默认使用 API，也可显式选择 CLI、MiniSWE 或 MCP。
 
 ## 项目关系
 
-- Intentlift 独立实现并运行编译器。src/intentlift/core 是固定编译机制，src/intentlift/extensions 是允许扩充的组件，src/intentlift/agents 集中全部 Agent 调用与权限宿主，knowledge 是受保护的先验知识。
+- Intentlift 独立实现并运行编译器。`src/intentlift/core/` 是固定编译机制，`extensions/` 是 Agent 可修改的组件，`agents/` 集中全部 Agent 调用与权限宿主。`validation/` 和 `knowledge/` 随包安装并受宿主保护。
 - CompilerInfra-lift 是独立的规则和结构参考项目，无代码依赖或运行调用。
-- lift-bench 独立编译、执行原始 CUDA 与输出 DSL，管理合法输入条件、独立参考及通过阈值。编译器 Agent 永远不能修改其内容。
+- lift-bench 从外部调用 `intentlift run`，负责登记工作负载、批量回归和独立复验。Intentlift 可以在未安装或检出 lift-bench 的环境中运行。
 - /home/wwq/compilerinfra、/home/wwq/Intent 只读，不参与新系统的构建或运行。
 
 ## 环境与运行
 
-当前专用环境是 /home/wwq/.venvs/lift-bench，使用 cuTile 1.6、PyTorch CUDA、CUDA Driver bindings、OpenAI SDK 和 Clang。原始 CUDA 源码使用系统 nvcc 编译。Bench 独立解析 IntentDSL，支持 cuTile 和有序标量 CUDA 两种 GPU 执行路径。
+Intentlift 使用 cuTile 1.6、PyTorch CUDA、CUDA Driver bindings、OpenAI SDK 和 Clang，原始 CUDA 源码使用系统 nvcc 编译。内置检验器独立解析 IntentDSL，支持 cuTile 和有序标量 CUDA 两种 GPU 执行路径。
 
-两个项目已在上述环境中 editable 安装，可以直接使用该环境的 intentlift 和 lift-bench 命令。也可以从源目录运行：
+在自己的环境安装 `python -m pip install .` 后可直接调用 `intentlift`。本机可使用 `/home/wwq/.venvs/intentir-lift/bin/python`。从源码运行的示例如下。
 
 ```bash
 export PYTHONPATH=/home/wwq/Intentlift/src
-export LIFT_PYTHON=/home/wwq/.venvs/lift-bench/bin/python
+export LIFT_PYTHON=/home/wwq/.venvs/intentir-lift/bin/python
 
 "$LIFT_PYTHON" -m intentlift.cli inspect
 
@@ -27,7 +27,7 @@ export LIFT_PYTHON=/home/wwq/.venvs/lift-bench/bin/python
   --tilelang-root /home/wwq/.venvs/tilelang018/lib/python3.10/site-packages/tilelang
 ```
 
-默认 API Agent 从 OPENAI_API_KEY、OPENAI_BASE_URL 读取连接配置；用 --model 或 OPENAI_MODEL 选择模型。通过 --agent-backend 显式选择其他入口，不因失败自动切换接口、模型或调用方式。凭据不进入编译 worker 或 Bench。
+默认 API Agent 从 OPENAI_API_KEY、OPENAI_BASE_URL 读取连接配置；用 --model 或 OPENAI_MODEL 选择模型。通过 --agent-backend 显式选择其他入口，不因失败自动切换接口、模型或调用方式。凭据不进入编译或检验 worker。
 
 ```bash
 "$LIFT_PYTHON" -m intentlift.cli run \
@@ -37,11 +37,11 @@ export LIFT_PYTHON=/home/wwq/.venvs/lift-bench/bin/python
   --model "$OPENAI_MODEL"
 ```
 
-真实 Kernel 测试使用 `intentlift run`。编译器能力缺失、生成错误或结果不一致会自动调用所选 Agent 后端。--bench、--bench-python、--clang、--cuda-path、--nvcc 均可显式指定。--run-root 只选择临时工作目录的父目录，运行结束仍会清理。
+真实 Kernel 测试使用 `intentlift run`。`intentlift describe` 读取输入合同。`intentlift validate --dsl /path/to/output.intent.py` 独立复验已有产物。三个命令使用同一组 `--dataset`、`--case` 与 `--tilelang-root` 参数。`--clang`、`--cuda-path`、`--nvcc` 可显式指定。`--run-root` 选择临时工作目录的父目录，运行结束自动清理。
 
-默认在 CUDA 上执行生成的 DSL。使用 `--dsl-backend cpu` 可选择 Bench 的原生 CPU 执行路径。原始 CUDA 仍在 GPU 执行，两侧使用同一份独立高精度参考。
+默认在 CUDA 上执行生成的 DSL。使用 `--dsl-backend cpu` 可选择内置检验器的原生 CPU 执行路径。原始 CUDA 仍在 GPU 执行，两侧使用同一份独立高精度参考。
 
-默认在系统临时目录完成编译、候选和 Bench 验证，成功或失败结束后删除中间文件。验证通过的 DSL 直接放在返回 JSON 的 dsl 字段；需要持久成品时用 --output 显式指定仓库外的输出位置。不保留历史运行目录。
+编译、候选和检验在系统临时目录完成，会话结束后清理。验证通过的 DSL 在返回 JSON 的 `dsl` 字段中。`--output` 可将成品存到指定的仓库外路径。
 
 ## Agent 调用入口
 
@@ -96,7 +96,7 @@ CLI 使用独立临时 HOME 和只读文件系统，原项目、Bench 和参考�
 }
 ```
 
-提供 task_context、inspect、read_file、propose_changes、compile、validate、stop 七个工具。客户端先读取 task_context 获取同一先验知识与实际输入。正常可编译任务不允许额外修改，验证不一致或能力缺失后才进入修复；任何修改最终仍由独立 Bench 判断。
+提供 task_context、inspect、read_file、propose_changes、compile、validate、stop 七个工具。客户端先读取 task_context 获取同一先验知识与实际输入。`propose_changes` 提交一组实际变更后，由宿主自动重新编译并检验。正常编译和检验通过时无需修改。
 
 同一 CLI 也支持 run --agent-backend mcp：需要修复时切换为 stdio 工具服务，最终摘要写 stderr，stdout 只传 MCP 消息。独立 MCP 入口更适合客户端的固定配置。连接结束后临时会话清理，不留下认证副本、轨迹或运行目录。
 
@@ -104,9 +104,9 @@ CLI 使用独立临时 HOME 和只读文件系统，原项目、Bench 和参考�
 
 Registry 提供具名表示及 verifier、具有输入/输出表示的阶段、功能规则和可检查的 pipeline。阶段连接必须吻合，最终输出必须是 IntentDSL 源码。组件注册位置由 inspect 查询。扩展可以相对导入同一候选目录下的辅助模块。Agent 可增加表示、阶段和连接。
 
-API 工具没有任意 shell。候选修改只能写扩展文件。编译 worker 由 bubblewrap 使用只读根文件系统、独立 PID/网络命名空间和临时目录执行。候选通过 Bench 并完成通用性及保留已有功能的分析后，宿主持有跨进程锁，核对正式基线和实测候选摘要，再原子交换完整扩展目录。读者在整个编译期间持有共享锁，旧基线上的候选需要重新开始修复。
+API 工具没有任意 shell。候选修改只能写扩展文件。编译 worker 由 bubblewrap 使用只读根文件系统、独立 PID/网络命名空间和临时目录执行。候选通过内置检验并完成通用性及保留已有功能的分析后，宿主锁定正式扩展、核对基线和实测候选摘要，再原子交换完整扩展目录。旧基线上的候选需要重新开始修复。
 
-每次编译完成必须验证当前真实 Kernel。默认不运行历史 Kernel；Agent 必须先做源码影响分析。无固定修复次数限制；环境/API/Bench 故障、越界、明确 DSL 表达障碍或已确认无进展时停止。
+每次编译完成必须验证当前真实 Kernel。默认只验证当前 Kernel，Agent 必须先做源码影响分析。无固定修复次数限制。工具链、设备、内置检验器或 API 故障、越界、明确 DSL 表达障碍或已确认无进展时停止。
 
 ## 当前能力边界
 
@@ -130,6 +130,6 @@ FP32 RMSNorm 支持已检查的行内平方和及 256 位向量读写。编译�
 
 单块单 tile 的 FlashAttention 路径检查共享暂存、异步拷贝及同步顺序，恢复四维 Q/K/V 和输出视图。计算保留 f32 点积与归一化、权重先转为 f16 的舍入点及 f16 输出。已实测的形状为 `(1, 1, 64, 64)`。多块或多 tile 注意力、因果遮罩、动态形状、其他低精度运算及 FP64 仍待扩充。
 
-Bench 按 Dataset 的固定形状和类型独立分配两侧缓冲区。两侧输出分别与同一份独立高精度参考比较，全部达标才通过。浮点按合同使用容差，整数、索引及要求精确的值采用精确比较。浮点的 NaN 位置与无穷符号必须符合参考，正负零按数值相等。含 f16 输入时追加有限次正规数条件，配对选择追加并列值条件。
+内置检验器按 Dataset 的固定形状和类型独立分配两侧缓冲区。原始 CUDA 与输出 DSL 分别与同一份独立高精度参考比较，全部达标才通过。浮点按合同使用容差，整数、索引及要求精确的值采用精确比较。浮点的 NaN 位置与无穷符号必须符合参考，正负零按数值相等。含 f16 输入时追加有限次正规数条件，配对选择追加并列值条件。
 
 当前状态、必要修改结论和实际测试结果统一维护在 [进度记录](PROGRESS.md)。中间文件使用后清理，记录不依赖历史运行文件。

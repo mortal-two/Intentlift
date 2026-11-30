@@ -7,7 +7,7 @@ from pathlib import Path
 import threading
 from ..core.errors import LiftError, require
 from ..core.extension_tree import fingerprint, publish_extensions, snapshot_extensions
-from ..core.sandbox import ROOT, EXTENSIONS, compiler_worker
+from ..core.sandbox import ROOT, PACKAGE, EXTENSIONS, KNOWLEDGE, VALIDATION, REFERENCE_PROJECTS, compiler_worker
 
 
 STOP_KINDS = {'no_progress', 'boundary_required', 'dsl_expression_obstacle'}
@@ -48,12 +48,12 @@ TOOLS = [
     function('task_context', 'Read the protected instructions, actual CUDA input and current failure.'),
     function('inspect', 'Query candidate component registrations and normal pipeline.'),
     function('read_file', 'Read compiler/knowledge by repository-relative path, component filename or approved absolute path.', {'path': TEXT}, ['path']),
-    function('propose_changes', 'Write complete candidate extension files. Explain functional generality and preservation.',
+    function('propose_changes', 'Submit complete candidate extension files for automatic recompilation and runtime validation. Explain functional generality and preservation.',
              {'files': {'type': 'array', 'items': {'type': 'object',
                         'properties': {'path': TEXT, 'content': TEXT}, 'required': ['path', 'content'], 'additionalProperties': False}},
               'functional_basis': TEXT, 'preservation_analysis': TEXT}, ['files', 'functional_basis', 'preservation_analysis']),
     function('compile', 'Run normal compiler pipeline on the candidate extensions.'),
-    function('validate', 'Recompile current candidate and run independent Bench on the exact generated DSL.'),
+    function('validate', 'Recompile current candidate and run the protected runtime validator on the exact generated DSL.'),
     function('stop', 'Report evidence for no progress, forbidden boundary, or proven DSL expression obstacle.',
              {'kind': {'type': 'string', 'enum': sorted(STOP_KINDS)}, 'evidence': TEXT,
               'next_requirement': TEXT}, ['kind', 'evidence', 'next_requirement']),
@@ -61,17 +61,17 @@ TOOLS = [
 
 
 class AgentHost:
-    def __init__(self, request, bench, work, model=None, backend="api", extension_root=None):
+    def __init__(self, request, validator, work, model=None, backend="api", extension_root=None):
         self.request = request
-        self.bench = bench
+        self.validator = validator
         self.work = Path(work).resolve()
         self.model = model
         self.backend = backend
         self._tool_lock = threading.RLock()
         self.extensions = Path(extension_root or EXTENSIONS).resolve(strict=True)
-        protected = (ROOT / "src/intentlift/core", ROOT / "src/intentlift/agents", ROOT / "knowledge",
-                     bench.root, ROOT.parent / "CompilerInfra-lift", ROOT.parent / "Intent", ROOT.parent / "compilerinfra")
-        require(not any(self.extensions.is_relative_to(path) for path in protected),
+        protected = (PACKAGE / 'core', PACKAGE / 'agents', KNOWLEDGE, VALIDATION)
+        require(not any(self.extensions.is_relative_to(path) or path.is_relative_to(self.extensions)
+                        for path in (*protected, *REFERENCE_PROJECTS)),
                 "invalid extension maintenance root", "boundary_required")
         self.needs_repair = True
         self.failure = {}
@@ -81,8 +81,7 @@ class AgentHost:
         self.warned_states = set()
         self.candidate = self.work / 'candidate'
         self.original = snapshot_extensions(self.extensions, self.candidate)
-        self.protected = {path: fingerprint(path) for path in (
-            ROOT / 'src/intentlift/core', ROOT / 'src/intentlift/agents', ROOT / 'knowledge', bench.root)}
+        self.protected = {path: fingerprint(path) for path in protected}
         self.attempt = 0
         self.accepted = None
         self.stopped = None
@@ -108,7 +107,7 @@ class AgentHost:
             return result
         dsl_path = result['dsl_path']
         validated = result['compiler_sha256']
-        result = self.bench.validate(dsl_path, self.work / f'validation_{self.attempt}')
+        result = self.validator.validate(dsl_path, self.work / f'validation_{self.attempt}')
         if not result.get('ok') and result.get('kind') in REPAIR_KINDS:
             self.needs_repair = True
         self.check_protected()
@@ -124,7 +123,7 @@ class AgentHost:
 
     def check_protected(self):
         for path, digest in self.protected.items():
-            require(fingerprint(path) == digest, 'protected framework, knowledge or Bench content changed during iteration',
+            require(fingerprint(path) == digest, 'protected framework, knowledge or runtime validation changed during iteration',
                     'boundary_required')
 
     def read_file(self, path):
@@ -139,12 +138,10 @@ class AgentHost:
                     root = self.candidate
                     break
             else:
-                if target.is_relative_to(ROOT / 'src/intentlift'):
-                    root = ROOT / 'src/intentlift'
-                elif target.is_relative_to(ROOT / 'knowledge'):
-                    root = ROOT / 'knowledge'
+                if target.is_relative_to(PACKAGE):
+                    root = PACKAGE
                 elif target in (ROOT / 'README.md', ROOT / 'AGENTS.md'):
-                    return {'ok': True, 'content': target.read_text()}
+                    root = ROOT
                 else:
                     raise LiftError('boundary_required', 'read path outside the compiler, knowledge and selected source', requested_path=path)
         else:
@@ -156,13 +153,13 @@ class AgentHost:
             elif len(parts) == 1 and (self.candidate / requested).is_file():
                 root, suffix = self.candidate, requested
             elif parts[:2] == ('src', 'intentlift'):
-                root, suffix = ROOT / 'src/intentlift', Path(*parts[2:])
-            elif parts[:1] in {('core',), ('agents',)}:
-                root, suffix = ROOT / 'src/intentlift', requested
+                root, suffix = PACKAGE, Path(*parts[2:])
+            elif parts[:1] in {('core',), ('agents',), ('validation',)}:
+                root, suffix = PACKAGE, requested
             elif parts[:1] == ('knowledge',):
-                root, suffix = ROOT / 'knowledge', Path(*parts[1:])
+                root, suffix = KNOWLEDGE, Path(*parts[1:])
             elif str(requested) in {'README.md', 'AGENTS.md'}:
-                return {'ok': True, 'content': (ROOT / requested).read_text()}
+                root, suffix = ROOT, requested
             else:
                 raise LiftError('boundary_required', 'read access limited to compiler and knowledge', requested_path=path)
             target = (root / suffix).resolve()
@@ -211,7 +208,10 @@ class AgentHost:
         if name == 'read_file':
             return self.read_file(**args)
         if name == 'propose_changes':
-            return self.propose_changes(**args)
+            proposed = self.propose_changes(**args)
+            if proposed['changed']:
+                return {**proposed, **self.validate(), 'validation_triggered': True}
+            return proposed
         if name == 'compile':
             return self.compile()
         if name == 'validate':
@@ -224,7 +224,7 @@ class AgentHost:
         raise LiftError('boundary_required', 'unknown tool requested')
 
     def context(self):
-        return {'instructions': (ROOT / 'knowledge/compiler.md').read_text(),
+        return {'instructions': (KNOWLEDGE / 'compiler.md').read_text(),
                 'failure': self.failure, 'request': self.request,
                 'cuda_source': Path(self.request['source']).read_text(),
                 'needs_repair': self.needs_repair, 'observations': self.observations}
@@ -240,7 +240,7 @@ class AgentHost:
                 'message': 'Use the registered tools for an evidence-based next step or stop with concrete evidence.'}
 
     def invoke(self, name, args):
-        # MCP clients may submit tools concurrently; candidate changes and Bench
+        # MCP clients may submit tools concurrently; candidate changes and runtime
         # acceptance must observe one ordered compiler state across all backends.
         with self._tool_lock:
             try:
@@ -266,7 +266,7 @@ class AgentHost:
             raise
         except (ValueError, TypeError, KeyError, SyntaxError) as exc:
             result = {'ok': False, 'kind': 'extension_invalid', 'message': str(exc)[:1000]}
-        if name in {'compile', 'validate'} and not result.get('ok') and result.get('kind') in REPAIR_KINDS:
+        if name in {'compile', 'validate', 'propose_changes'} and not result.get('ok') and result.get('kind') in REPAIR_KINDS:
             signature = (semantic_state(self.candidate), result.get('kind'), result.get('message'),
                          result.get('stage'), result.get('cuda_opcode'))
             if signature in self.failed_states:
@@ -278,7 +278,7 @@ class AgentHost:
                     result['next_step_required'] = 'Identical failure with unchanged code. Modify with new evidence or report no_progress.'
                     self.warned_states.add(signature)
             self.failed_states.add(signature)
-        if name == 'validate' and result.get('kind') == 'source_result_mismatch':
+        if result.get('kind') == 'source_result_mismatch':
             self.stopped = result
             return result
         if not result.get('ok') and result.get('kind') not in REPAIR_KINDS | STOP_KINDS:
