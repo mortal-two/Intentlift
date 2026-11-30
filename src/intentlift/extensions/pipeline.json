@@ -1,1 +1,1 @@
-["cuda.parse", "cuda.attention", "cuda.convolution", "cuda.normalization", "cuda.bf16_pointwise", "cuda.tail_pointwise", "intentdsl.emit"]
+["cuda.parse", "cuda.attention", "cuda.convolution", "cuda.normalization", "cuda.bf16_pointwise", "cuda.const_grid_locals", "cuda.dot_or_grid_stride", "intentdsl.dot_or_emit"]
