@@ -1,0 +1,351 @@
+"""Independent CUDA lowering for the scalar, ordered IntentDSL subset."""
+import ast
+import math
+
+from ..core.errors import LiftError
+from .errors import require
+
+
+TYPES = {'f16': '__half', 'bf16': '__nv_bfloat16', 'f32': 'float', 'i8': 'int8_t',
+         'u8': 'uint8_t', 'i32': 'int', 'i64': 'int64_t', 'index': 'int', 'bool': 'bool'}
+UNSIGNED_TYPES = {'i32': 'unsigned', 'i64': 'uint64_t'}
+BINARY = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/'}
+NARROW_BINARY = {ast.Add: '__hadd', ast.Mult: '__hmul'}
+INDEX_OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.FloorDiv: '/', ast.Mod: '%'}
+COMPARE = {ast.Lt: '<', ast.LtE: '<=', ast.Gt: '>', ast.GtE: '>=', ast.Eq: '==', ast.NotEq: '!='}
+UNARY_MATH = {'exp2': 'exp2f', 'exp': 'expf', 'log': 'logf', 'rsqrt': 'rsqrtf', 'sqrt': 'sqrtf'}
+MATH_FLAGS = {'approximate', 'flush_to_zero'}
+FLOAT_CASTS = {('f16', 'f32'): '__half2float', ('f32', 'f16'): '__float2half_rn',
+               ('bf16', 'f32'): '__bfloat162float', ('f32', 'bf16'): '__float2bfloat16_rn'}
+
+
+class OrderedKernel:
+    def __init__(self, namespace, function, views):
+        self.namespace = namespace
+        self.function = function
+        self.views = views
+        self.coordinates = []
+        self.values = {}
+        self.written = set()
+        self.lines = []
+        self.serial_depth = 0
+        self.counter = 0
+
+    def op(self, node, name):
+        return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id == self.namespace and node.attr == name)
+
+    def emit(self, text):
+        self.lines.append('    ' * (1 + self.serial_depth) + text)
+
+    def fresh(self):
+        self.counter += 1
+        return f'v{self.counter}'
+
+    def dimension(self, node):
+        if (isinstance(node, ast.Call) and not node.keywords and len(node.args) == 1
+                and isinstance(node.func, ast.Attribute) and node.func.attr == 'dim'
+                and isinstance(node.func.value, ast.Name) and node.func.value.id in self.views
+                and isinstance(node.args[0], ast.Constant) and type(node.args[0].value) is int):
+            shape = self.views[node.func.value.id]['shape']
+            axis = node.args[0].value
+            require(0 <= axis < len(shape), 'invalid ordered dimension', 'generated_program_invalid')
+            return shape[axis]
+        return None
+
+    def index(self, node):
+        """An integer expression and its inclusive range under this launch."""
+        if isinstance(node, ast.Name):
+            code, dtype, bounds = self.values.get(node.id, (None, None, None))
+            if dtype == 'index':
+                return code, bounds
+        if isinstance(node, ast.Constant) and type(node.value) is int and 0 <= node.value < (1 << 31):
+            return str(node.value), (node.value, node.value)
+        dim = self.dimension(node)
+        if dim is not None:
+            return str(dim), (dim, dim)
+        if not isinstance(node, ast.BinOp) or type(node.op) not in INDEX_OPS:
+            return None
+        left, right = self.index(node.left), self.index(node.right)
+        if left is None or right is None:
+            return None
+        lhs, (a, b) = left
+        rhs, (c, d) = right
+        op = type(node.op)
+        if op is ast.Add:
+            bounds = a + c, b + d
+        elif op is ast.Sub:
+            bounds = a - d, b - c
+        elif op is ast.Mult:
+            products = (a * c, a * d, b * c, b * d)
+            bounds = min(products), max(products)
+        else:
+            require(a >= 0 and c > 0, 'integer divisor or dividend cannot be used safely',
+                    'generated_program_invalid')
+            bounds = (a // d, b // c) if op is ast.FloorDiv else (0, min(b, d - 1))
+        require(-(1 << 31) <= bounds[0] <= bounds[1] < (1 << 31),
+                'index expression exceeds signed 32-bit range', 'bench_unsupported')
+        return f'({lhs} {INDEX_OPS[op]} {rhs})', bounds
+
+    def access(self, node, store=False):
+        require(isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+                and node.value.id in self.views, 'ordered access must name a declared view', 'bench_unsupported')
+        name = node.value.id
+        view = self.views[name]
+        require(view['mode'] in ({'output', 'inout'} if store else {'input', 'inout'}),
+                'ordered access violates view direction', 'generated_program_invalid')
+        require(math.prod(view['shape']) <= (1 << 31),
+                'ordered view exceeds the signed index range', 'bench_unsupported')
+        indices = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        require(len(indices) == len(view['shape']), 'ordered access rank mismatch', 'generated_program_invalid')
+        names = [index.id if isinstance(index, ast.Name) else None for index in indices]
+        if store:
+            require(not self.serial_depth and names == self.coordinates and name not in self.written,
+                    'output must be written once at the complete parallel coordinate', 'generated_program_invalid')
+        offset = '0'
+        for index, extent in zip(indices, view['shape']):
+            checked = self.index(index)
+            require(checked is not None, 'ordered access requires a proven index', 'bench_unsupported')
+            code, (lo, hi) = checked
+            require(0 <= lo <= hi < extent and (not store or (lo == 0 and hi + 1 == extent)),
+                    'ordered member coordinate is outside the view extent', 'generated_program_invalid')
+            offset = f'(({offset}) * {extent} + {code})'
+        return f"p{view['position']}[{offset}]", view['dtype']
+
+    def expression(self, node):
+        index = self.index(node)
+        if index is not None:
+            return index[0], 'index'
+        if isinstance(node, ast.Name) and node.id in self.values:
+            code, dtype, _ = self.values[node.id]
+            return code, dtype
+        if isinstance(node, ast.Subscript):
+            return self.access(node)
+        if self.op(node, 'inf'):
+            return 'CUDART_INF_F', 'f32'
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            code, dtype = self.expression(node.operand)
+            require(dtype == 'f32', 'unsupported unary operand type', 'bench_unsupported')
+            return f'(-{code})', dtype
+        if isinstance(node, ast.BinOp) and type(node.op) in BINARY:
+            left, ltype = self.expression(node.left)
+            right, rtype = self.expression(node.right)
+            operation = type(node.op)
+            if ltype == rtype and operation in NARROW_BINARY:
+                if ltype in {'f16', 'bf16'}:
+                    return f'{NARROW_BINARY[operation]}({left}, {right})', ltype
+                if ltype in UNSIGNED_TYPES:
+                    unsigned = UNSIGNED_TYPES[ltype]
+                    return (f'static_cast<{TYPES[ltype]}>('
+                            f'static_cast<{unsigned}>({left}) {BINARY[operation]} '
+                            f'static_cast<{unsigned}>({right}))', ltype)
+            require(ltype == rtype == 'f32', 'ordered arithmetic requires f32 operands', 'bench_unsupported')
+            return f'({left} {BINARY[type(node.op)]} {right})', 'f32'
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in COMPARE:
+            left, ltype = self.expression(node.left)
+            right, rtype = self.expression(node.comparators[0])
+            require(ltype == rtype and ltype in {'f32', 'i32', 'index'}, 'comparison type mismatch', 'generated_program_invalid')
+            return f'({left} {COMPARE[type(node.ops[0])]} {right})', 'bool'
+        if isinstance(node, ast.IfExp):
+            cond, ctype = self.expression(node.test)
+            require(ctype == 'bool', 'conditional requires a boolean', 'generated_program_invalid')
+            yes = self.conditional_value(node.test, node.body, True)
+            no = self.conditional_value(node.test, node.orelse, False)
+            if yes is None or no is None:
+                return yes or no
+            yes, ytype = yes
+            no, ntype = no
+            require(ctype == 'bool' and ytype == ntype, 'invalid typed conditional', 'generated_program_invalid')
+            return f'({cond} ? {yes} : {no})', ytype
+        if not isinstance(node, ast.Call):
+            raise LiftError('bench_unsupported', 'unsupported ordered DSL expression')
+        if isinstance(node.func, ast.Attribute) and self.op(node.func, node.func.attr):
+            name = node.func.attr
+            if name in UNARY_MATH or name == 'fdiv':
+                return self.math_call(name, node)
+        require(not node.keywords, 'unsupported ordered DSL keywords', 'bench_unsupported')
+        if (self.op(node.func, 'f32') and len(node.args) == 1) or (
+            self.op(node.func, 'cast') and len(node.args) == 2
+            and isinstance(node.args[0], ast.Constant) and self.op(node.args[1], 'f32')
+        ):
+            from .dsl import f32_literal
+            return float(f32_literal(node.args[0])).hex() + 'f', 'f32'
+        if self.op(node.func, 'i32') and len(node.args) == 1:
+            try:
+                value = ast.literal_eval(node.args[0])
+            except (ValueError, TypeError) as exc:
+                raise LiftError('generated_program_invalid', 'expected an i32 literal') from exc
+            require(type(value) is int and -(1 << 31) <= value < (1 << 31),
+                    'i32 literal out of range', 'generated_program_invalid')
+            return f'({value})', 'i32'
+        if self.op(node.func, 'cast') and len(node.args) == 2:
+            code, source = self.expression(node.args[0])
+            if self.op(node.args[1], source):
+                return code, source
+            for (original_type, target), conversion in FLOAT_CASTS.items():
+                if source == original_type and self.op(node.args[1], target):
+                    return f'{conversion}({code})', target
+            if self.op(node.args[1], 'i32') and source in {'index', 'i8', 'u8'}:
+                return f'static_cast<int>({code})', 'i32'
+            if self.op(node.args[1], 'i32') and source == 'f32':
+                return f'__float2int_rz({code})', 'i32'
+            raise LiftError('bench_unsupported', 'unsupported ordered cast')
+        if self.op(node.func, 'maximum_num') and len(node.args) == 2:
+            left, ltype = self.expression(node.args[0])
+            right, rtype = self.expression(node.args[1])
+            require(ltype == rtype == 'f32', 'maximum_num requires f32 operands', 'generated_program_invalid')
+            return f'fmaxf({left}, {right})', 'f32'
+        raise LiftError('bench_unsupported', 'unsupported ordered DSL call')
+
+    def math_call(self, name, node):
+        arity = 2 if name == 'fdiv' else 1
+        require(len(node.args) == arity, f'{name} requires {arity} operands', 'generated_program_invalid')
+        keys = {flag.arg for flag in node.keywords}
+        allowed = set() if name == 'rsqrt' else MATH_FLAGS
+        require(len(keys) == len(node.keywords) and keys <= allowed
+                and all(isinstance(flag.value, ast.Constant) and type(flag.value.value) is bool
+                        for flag in node.keywords),
+                f'{name} requires supported boolean math flags', 'generated_program_invalid')
+        require(not any(flag.value.value for flag in node.keywords),
+                f'{name} requests approximate or flush-to-zero execution', 'bench_unsupported')
+        operands = [self.expression(arg) for arg in node.args]
+        require(all(dtype == 'f32' for _, dtype in operands),
+                f'{name} requires f32 operands', 'generated_program_invalid')
+        args = ', '.join(code for code, _ in operands)
+        if name == 'fdiv':
+            return f'__fdiv_rn({args})', 'f32'
+        return f'{UNARY_MATH[name]}({args})', 'f32'
+
+    def conditional_value(self, predicate, expression, taken):
+        """Refine simple signed bounds in each executable arm of a selection."""
+        if (not isinstance(predicate, ast.Compare) or len(predicate.ops) != 1
+                or not isinstance(predicate.left, ast.Name)):
+            return self.expression(expression)
+        name = predicate.left.id
+        prior = self.values.get(name)
+        rhs = self.index(predicate.comparators[0])
+        if prior is None or prior[1] != 'index' or rhs is None or rhs[1][0] != rhs[1][1]:
+            return self.expression(expression)
+        op = type(predicate.ops[0])
+        limit = rhs[1][0]
+        lo, hi = prior[2]
+        if op is ast.Lt or op is ast.LtE:
+            boundary = limit + (op is ast.LtE)
+            lo, hi = (lo, min(hi, boundary - 1)) if taken else (max(lo, boundary), hi)
+        elif op is ast.Gt or op is ast.GtE:
+            boundary = limit + (op is ast.Gt)
+            lo, hi = (max(lo, boundary), hi) if taken else (lo, min(hi, boundary - 1))
+        elif (op is ast.Eq and taken) or (op is ast.NotEq and not taken):
+            lo, hi = max(lo, limit), min(hi, limit)
+        if lo > hi:
+            return None
+        self.values[name] = (prior[0], prior[1], (lo, hi))
+        try:
+            return self.expression(expression)
+        finally:
+            self.values[name] = prior
+
+    def statements(self, statements):
+        for stmt in statements:
+            if isinstance(stmt, ast.For):
+                static = isinstance(stmt.iter, ast.Call) and self.op(stmt.iter.func, 'static_range')
+                require(isinstance(stmt.target, ast.Name) and isinstance(stmt.iter, ast.Call)
+                        and (static or self.op(stmt.iter.func, 'ordered')) and len(stmt.iter.args) == 1
+                        and not stmt.iter.keywords and not stmt.orelse,
+                        'expected an explicitly ordered loop', 'bench_unsupported')
+                name = stmt.target.id
+                require(name not in self.values and name not in self.views and name != self.namespace,
+                        'loop index shadows a binding', 'generated_program_invalid')
+                bound = stmt.iter.args[0]
+                if static:
+                    require(isinstance(bound, ast.Constant) and type(bound.value) is int,
+                            'static_range requires an integer literal', 'generated_program_invalid')
+                checked = self.index(bound)
+                require(checked is not None, 'ordered loop needs a bounded integer extent', 'bench_unsupported')
+                code, (minimum, maximum) = checked
+                require(0 <= minimum <= maximum <= 1024 and self.serial_depth < 4,
+                        'ordered loop bound is outside the supported range', 'bench_unsupported')
+                if maximum == 0:
+                    continue
+                saved = self.values.copy()
+                counter = self.fresh()
+                self.values[name] = (counter, 'index', (0, maximum - 1))
+                self.emit(f'for (int {counter} = 0; {counter} < {code}; ++{counter}) {{')
+                self.serial_depth += 1
+                self.statements(stmt.body)
+                self.serial_depth -= 1
+                self.emit('}')
+                self.values = saved
+                continue
+            require(isinstance(stmt, ast.Assign) and len(stmt.targets) == 1,
+                    'unsupported ordered DSL statement', 'bench_unsupported')
+            target = stmt.targets[0]
+            source, dtype = self.expression(stmt.value)
+            if isinstance(target, ast.Subscript):
+                dest, target_dtype = self.access(target, store=True)
+                require(dtype == target_dtype, 'ordered output dtype mismatch', 'generated_program_invalid')
+                self.emit(f'{dest} = {source};')
+                self.written.add(target.value.id)
+                continue
+            require(isinstance(target, ast.Name) and target.id not in self.views and target.id != self.namespace,
+                    'invalid scalar assignment', 'generated_program_invalid')
+            old = self.values.get(target.id)
+            if old is None:
+                dest = self.fresh()
+                bounds = self.index(stmt.value)[1] if dtype == 'index' else None
+                self.values[target.id] = (dest, dtype, bounds)
+                self.emit(f'{TYPES[dtype]} {dest} = {source};')
+            else:
+                dest, previous, bound = old
+                require(dtype == previous and bound is None, 'cannot retype a local or change an index', 'generated_program_invalid')
+                self.emit(f'{dest} = {source};')
+
+    def lower(self, cpu=False):
+        body, extents = self.function.body, []
+        while len(body) == 1 and isinstance(body[0], ast.For):
+            loop = body[0]
+            if not isinstance(loop.iter, ast.Call) or not self.op(loop.iter.func, 'parallel'):
+                break
+            require(not loop.orelse and len(loop.iter.args) == 1 and not loop.iter.keywords,
+                    'invalid ordered parallel domain', 'bench_unsupported')
+            extent = loop.iter.args[0]
+            if isinstance(loop.target, ast.Tuple):
+                require(isinstance(extent, ast.Tuple) and 1 <= len(extent.elts) == len(loop.target.elts) <= 4,
+                        'parallel coordinate and extent tuples differ', 'generated_program_invalid')
+                targets, bounds = loop.target.elts, extent.elts
+            else:
+                targets, bounds = [loop.target], [extent]
+            for target, extent in zip(targets, bounds):
+                require(isinstance(target, ast.Name), 'parallel coordinate must be a name',
+                        'generated_program_invalid')
+                name = target.id
+                require(name not in self.values and name not in self.views and name != self.namespace,
+                        'parallel coordinate shadows a binding', 'generated_program_invalid')
+                bound = self.dimension(extent)
+                require(bound is not None, 'parallel bound must be a static view dimension', 'bench_unsupported')
+                self.coordinates.append(name)
+                extents.append(bound)
+                self.values[name] = (self.fresh(), 'index', (0, bound - 1))
+            body = loop.body
+        size = math.prod(extents)
+        require(0 < len(extents) <= 4 and 0 < size < (1 << 30),
+                'unsupported ordered execution domain', 'bench_unsupported')
+        if not cpu:
+            self.emit('int linear = blockIdx.x * blockDim.x + threadIdx.x;')
+            self.emit(f'if (linear >= {size}) return;')
+        for axis, name in enumerate(self.coordinates):
+            stride = math.prod(extents[axis + 1:])
+            self.emit(f'int {self.values[name][0]} = (linear / {stride}) % {extents[axis]};')
+        self.statements(body)
+        require(self.written == {name for name, view in self.views.items() if view['mode'] != 'input'},
+                'ordered program must write all observable views', 'generated_program_invalid')
+        params = ', '.join(f"{TYPES[view['dtype']]} *p{view['position']}" for view in self.views.values())
+        if cpu:
+            require(not any(self.op(node, 'bf16') for node in ast.walk(self.function)),
+                    'native CPU backend does not implement bfloat16', 'bench_unsupported')
+            lines = '\n'.join('    ' + line for line in self.lines)
+            return (f'extern "C" void execute({params}) {{\n'
+                    f'    for (int linear = 0; linear < {size}; ++linear) {{\n{lines}\n    }}\n}}\n')
+        native = ('#include <stdint.h>\n#include <cuda_fp16.h>\n#include <cuda_bf16.h>\n#include <math_constants.h>\n'
+                  f'extern "C" __global__ void execute({params}) {{\n' + '\n'.join(self.lines) + '\n}\n')
+        return native, ((size + 127) // 128, 1, 1), (128, 1, 1)
