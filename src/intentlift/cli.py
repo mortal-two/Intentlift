@@ -60,12 +60,12 @@ def main():
                 result = validator.validate(args.dsl, work / 'validation')
             else:
                 request = {**prepare_request(validator, args.clang, args.cuda_path), 'extension_root': str(EXTENSIONS)}
-                result = compiler_worker(request)
+                result = compiler_worker(request, diagnose_source=True)
                 compiled_from = result['compiler_sha256']
                 if result.get('ok'):
                     dsl = work / 'generated.intent.py'
                     dsl.write_text(result['dsl'])
-                    result = validator.validate(dsl, work / 'validation')
+                    result = validator.validate(dsl, work / 'validation', generated=True)
                 if not result.get('ok') and result.get('kind') in REPAIR_KINDS:
                     agent_invoked = True
                     result = AgentHost(request, validator, work, args.model, backend=args.agent_backend).run(result)
@@ -84,7 +84,7 @@ def main():
     except LiftError as exc:
         result = exc.record()
     except Exception as exc:
-        result = {'ok': False, 'kind': 'infrastructure_failure', 'message': f'{type(exc).__name__}: {exc}'}
+        result = LiftError('infrastructure_failure', f'{type(exc).__name__}: {exc}').record()
     finally:
         if temporary is not None:
             temporary.cleanup()

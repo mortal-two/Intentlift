@@ -2,6 +2,7 @@
 import ast
 import math
 
+from ..core.dsl_output import dimension_expression, view_dimension
 from ..core.errors import LiftError
 from .errors import require
 
@@ -13,7 +14,9 @@ BINARY = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/'}
 NARROW_BINARY = {ast.Add: '__hadd', ast.Mult: '__hmul'}
 INDEX_OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.FloorDiv: '/', ast.Mod: '%'}
 COMPARE = {ast.Lt: '<', ast.LtE: '<=', ast.Gt: '>', ast.GtE: '>=', ast.Eq: '==', ast.NotEq: '!='}
-UNARY_MATH = {'exp2': 'exp2f', 'exp': 'expf', 'log': 'logf', 'rsqrt': 'rsqrtf', 'sqrt': 'sqrtf'}
+POSITIONAL_UNARY_MATH = {'sin': 'sinf', 'cos': 'cosf', 'log2': 'log2f'}
+UNARY_MATH = {'exp2': 'exp2f', 'exp': 'expf', 'log': 'logf', 'rsqrt': 'rsqrtf', 'sqrt': 'sqrtf',
+              **POSITIONAL_UNARY_MATH}
 MATH_FLAGS = {'approximate', 'flush_to_zero'}
 FLOAT_CASTS = {('f16', 'f32'): '__half2float', ('f32', 'f16'): '__float2half_rn',
                ('bf16', 'f32'): '__bfloat162float', ('f32', 'bf16'): '__float2bfloat16_rn'}
@@ -43,15 +46,28 @@ class OrderedKernel:
         return f'v{self.counter}'
 
     def dimension(self, node):
-        if (isinstance(node, ast.Call) and not node.keywords and len(node.args) == 1
-                and isinstance(node.func, ast.Attribute) and node.func.attr == 'dim'
-                and isinstance(node.func.value, ast.Name) and node.func.value.id in self.views
-                and isinstance(node.args[0], ast.Constant) and type(node.args[0].value) is int):
-            shape = self.views[node.func.value.id]['shape']
-            axis = node.args[0].value
-            require(0 <= axis < len(shape), 'invalid ordered dimension', 'generated_program_invalid')
-            return shape[axis]
-        return None
+        reference = view_dimension(node)
+        if reference is None:
+            return None
+        view, axis = reference
+        if view not in self.views:
+            return None
+        shape = self.views[view]['shape']
+        require(0 <= axis < len(shape), 'invalid ordered dimension', 'generated_program_invalid')
+        return shape[axis]
+
+    def parallel_bound(self, node):
+        bound = self.dimension(node)
+        if bound is not None:
+            return bound
+        axis = len(self.coordinates)
+        output = next((name for name, view in self.views.items()
+                       if view['mode'] != 'input' and axis < len(view['shape'])), None)
+        if output is not None and isinstance(node, ast.Constant) and type(node.value) is int:
+            raise LiftError('bench_unsupported', 'parallel bound must be a static view dimension',
+                            diagnostic_code='parallel_literal_extent', line=node.lineno,
+                            actual=node.value, expected=dimension_expression(output, axis))
+        raise LiftError('bench_unsupported', 'parallel bound must be a static view dimension', line=node.lineno)
 
     def index(self, node):
         """An integer expression and its inclusive range under this launch."""
@@ -125,7 +141,16 @@ class OrderedKernel:
             return 'CUDART_INF_F', 'f32'
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             code, dtype = self.expression(node.operand)
-            require(dtype == 'f32', 'unsupported unary operand type', 'bench_unsupported')
+            if dtype != 'f32':
+                details = {'operator': '-', 'operand_type': dtype, 'line': node.lineno,
+                           'column': node.col_offset + 1}
+                if dtype == 'f16':
+                    details.update(
+                        diagnostic_code='f16_unary_negation',
+                        hint='Use I.cast(-I.inf, I.f16) for proven FP16 negative infinity. '
+                             'For a general FP16 value, widen to f32, negate, then narrow to f16.',
+                    )
+                raise LiftError('bench_unsupported', 'unsupported unary operand type', **details)
             return f'(-{code})', dtype
         if isinstance(node, ast.BinOp) and type(node.op) in BINARY:
             left, ltype = self.expression(node.left)
@@ -161,6 +186,9 @@ class OrderedKernel:
             raise LiftError('bench_unsupported', 'unsupported ordered DSL expression')
         if isinstance(node.func, ast.Attribute) and self.op(node.func, node.func.attr):
             name = node.func.attr
+            require(name not in {'f16', 'bf16'},
+                    f'I.{name} is a dtype; use I.cast(value, I.{name})',
+                    'generated_program_invalid')
             if name in UNARY_MATH or name == 'fdiv':
                 return self.math_call(name, node)
         require(not node.keywords, 'unsupported ordered DSL keywords', 'bench_unsupported')
@@ -201,7 +229,7 @@ class OrderedKernel:
         arity = 2 if name == 'fdiv' else 1
         require(len(node.args) == arity, f'{name} requires {arity} operands', 'generated_program_invalid')
         keys = {flag.arg for flag in node.keywords}
-        allowed = set() if name == 'rsqrt' else MATH_FLAGS
+        allowed = set() if name == 'rsqrt' or name in POSITIONAL_UNARY_MATH else MATH_FLAGS
         require(len(keys) == len(node.keywords) and keys <= allowed
                 and all(isinstance(flag.value, ast.Constant) and type(flag.value.value) is bool
                         for flag in node.keywords),
@@ -277,8 +305,15 @@ class OrderedKernel:
                 self.emit('}')
                 self.values = saved
                 continue
-            require(isinstance(stmt, ast.Assign) and len(stmt.targets) == 1,
-                    'unsupported ordered DSL statement', 'bench_unsupported')
+            if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
+                details = {'node_kind': type(stmt).__name__, 'line': stmt.lineno, 'column': stmt.col_offset + 1}
+                if isinstance(stmt, ast.If):
+                    details.update(
+                        diagnostic_code='ordered_if_statement',
+                        hint='Use a conditional expression for a typed value and emit each store at its '
+                             'proven parallel coordinate.',
+                    )
+                raise LiftError('bench_unsupported', 'unsupported ordered DSL statement', **details)
             target = stmt.targets[0]
             source, dtype = self.expression(stmt.value)
             if isinstance(target, ast.Subscript):
@@ -321,8 +356,7 @@ class OrderedKernel:
                 name = target.id
                 require(name not in self.values and name not in self.views and name != self.namespace,
                         'parallel coordinate shadows a binding', 'generated_program_invalid')
-                bound = self.dimension(extent)
-                require(bound is not None, 'parallel bound must be a static view dimension', 'bench_unsupported')
+                bound = self.parallel_bound(extent)
                 self.coordinates.append(name)
                 extents.append(bound)
                 self.values[name] = (self.fresh(), 'index', (0, bound - 1))

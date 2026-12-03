@@ -1,52 +1,11 @@
 """Clang-based CUDA capture and checked pointwise member computation."""
-import hashlib
 import itertools
-import json
 import math
-from pathlib import Path
-import subprocess
 from intentlift.core.errors import require, LiftError
 from ._cuda_ast import (COMPARISONS, assignment, callee, children, declaration, guard, index_values,
                        literal_integer, ordered_body, ordered_loop, qual_type, ref_is,
                        source_spelling, subscript, unwrap)
 from ._cuda_math import capture_math
-
-
-def parse(request, context, registry):
-    path = Path(request["source"])
-    require(hashlib.sha256(path.read_bytes()).hexdigest() == request["source_sha256"],
-            "source changed since Bench described it", "input_invalid")
-    command = [request["clang"], "-x", "cuda", "--cuda-path=" + request["cuda_path"],
-               "--cuda-gpu-arch=" + request["arch"], "--cuda-device-only", "-nocudalib",
-               "-Wno-unknown-cuda-version", "-Wno-deprecated-literal-operator", "-std=c++17"]
-    for directory in request["include_dirs"]:
-        command += ["-I", directory]
-    for header in request.get("force_includes", []):
-        command += ["-include", header]
-    command += ["-fsyntax-only", "-Xclang", "-ast-dump=json", "-Xclang",
-                "-ast-dump-filter=" + request["entry"], str(path)]
-    result = subprocess.run(command, capture_output=True, text=True)
-    if result.returncode:
-        errors = [line for line in result.stderr.splitlines() if "error:" in line]
-        if errors and all("[-Waddress-of-temporary]" in line for line in errors):
-            # Some nvcc snapshots use a temporary vector's address within its
-            # full expression. Only retry this diagnostic; capture still checks
-            # the resulting AST, and Bench independently compiles the source.
-            compatible = [*command[:-1], "-Wno-address-of-temporary", command[-1]]
-            result = subprocess.run(compatible, capture_output=True, text=True)
-    require(result.returncode == 0, "Clang could not parse CUDA", "source_compile_failed",
-            diagnostic=result.stderr[-3000:])
-    decoder = json.JSONDecoder()
-    remaining = result.stdout.lstrip()
-    definitions = []
-    while remaining:
-        node, end = decoder.raw_decode(remaining)
-        if node.get("kind") == "FunctionDecl" and node.get("name") == request["entry"]:
-            if any(child["kind"] == "CompoundStmt" for child in node.get("inner", [])):
-                definitions.append(node)
-        remaining = remaining[end:].lstrip()
-    require(len(definitions) == 1, "expected exactly one selected CUDA definition", "input_invalid")
-    return {"function": definitions[0], "contract": request}
 
 
 def member_axes(indices, shape, output_indices, output_shape, allow_transpose):
@@ -208,7 +167,7 @@ def capture_segmented_scan(statements, bindings, contract):
     segment = 32
     require(contract["block"][1:] == [1, 1] and lanes in {32, 64, 128, 256, 512, 1024}
             and 0 < math.prod(contract["grid"]) <= 1024, "unsupported scan launch geometry")
-    spelling = source_spelling(fn, Path(contract["source"]).read_bytes())
+    spelling = source_spelling(fn)
     require(fn["referencedDecl"]["kind"] == "CXXMethodDecl"
             and spelling == f"tl::CumSum2D<{lanes},1,false>::run".encode()
             and len(args) == 4 and literal_integer(args[2]) == 1, "unsupported scan operator or logical row count")
@@ -533,16 +492,10 @@ def capture_indexed_selection(statements, bindings, contract):
     local_max(peak_local, peak, scores, "float")
     local_max(index_local, chosen, indices, "int")
 
-    original = Path(contract["source"]).read_bytes()
-
     def warp_max(phase, accumulator, dtype):
         function, args = callee(row_update(phase, accumulator))
         expected = f"tl::AllReduce<tl::MaxOp,{cohort},1,0,tl::NamedBarrier<{lanes}>>::run"
-        begin, end = (function["range"][key] for key in ("begin", "end"))
-        # Clang exposes the enclosing template arguments in the qualified token
-        # range, rather than as children of the resolved DeclRefExpr.
-        spelling = original[begin.get("offset", 0):end.get("offset", 0) + end["tokLen"]]
-        require(b"".join(spelling.split()) == expected.encode()
+        require(source_spelling(function) == expected.encode()
                 and function["referencedDecl"]["kind"] == "CXXMethodDecl"
                 and len(args) == 2 and qual_type(args[0]) == dtype
                 and private_at(args[0], accumulator) and args[1]["kind"] == "CXXDefaultArgExpr",
@@ -748,5 +701,4 @@ def verify_pointwise(value):
 def register(registry):
     registry.representation("cuda_ast", verify_ast)
     registry.representation("pointwise", verify_pointwise)
-    registry.stage("cuda.parse", "cuda_request", "cuda_ast", parse)
     registry.stage("cuda.pointwise", "cuda_ast", "pointwise", capture)

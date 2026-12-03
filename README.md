@@ -7,39 +7,41 @@
 - Intentlift 独立实现并运行编译器。`src/intentlift/core/` 是固定编译机制，`extensions/` 是 Agent 可修改的组件，`agents/` 集中全部 Agent 调用与权限宿主。`validation/` 和 `knowledge/` 随包安装并受宿主保护。
 - CompilerInfra-lift 是独立的规则和结构参考项目，无代码依赖或运行调用。
 - lift-bench 从外部调用 `intentlift run`，负责登记工作负载、批量回归和独立复验。Intentlift 可以在未安装或检出 lift-bench 的环境中运行。
-- /home/wwq/compilerinfra、/home/wwq/Intent 只读，不参与新系统的构建或运行。
+- ~/compilerinfra、~/Intent 只读，不参与新系统的构建或运行。
 
 ## 环境与运行
 
 Intentlift 使用 cuTile 1.6、PyTorch CUDA、CUDA Driver bindings、OpenAI SDK 和 Clang，原始 CUDA 源码使用系统 nvcc 编译。内置检验器独立解析 IntentDSL，支持 cuTile 和有序标量 CUDA 两种 GPU 执行路径。
 
-在自己的环境安装 `python -m pip install .` 后可直接调用 `intentlift`。本机可使用 `/home/wwq/.venvs/intentir-lift/bin/python`。从源码运行的示例如下。
+在自己的环境安装 `python -m pip install .` 后可直接调用 `intentlift`。从本仓库根目录运行的示例如下。
 
 ```bash
-export PYTHONPATH=/home/wwq/Intentlift/src
-export LIFT_PYTHON=/home/wwq/.venvs/intentir-lift/bin/python
+export PYTHONPATH="$PWD/src"
+export LIFT_PYTHON=/path/to/intentlift-env/bin/python
 
 "$LIFT_PYTHON" -m intentlift.cli inspect
 
 "$LIFT_PYTHON" -m intentlift.cli run \
-  --dataset /home/wwq/Dataset/TianchenIR-MultiFrontend \
+  --dataset /path/to/bench-data/TianchenIR-MultiFrontend \
   --case vector_add \
-  --tilelang-root /home/wwq/.venvs/tilelang018/lib/python3.10/site-packages/tilelang
+  --tilelang-root /path/to/site-packages/tilelang
 ```
 
 默认 API Agent 从 OPENAI_API_KEY、OPENAI_BASE_URL 读取连接配置；用 --model 或 OPENAI_MODEL 选择模型。通过 --agent-backend 显式选择其他入口，不因失败自动切换接口、模型或调用方式。凭据不进入编译或检验 worker。
 
 ```bash
 "$LIFT_PYTHON" -m intentlift.cli run \
-  --dataset /home/wwq/Dataset/TianchenIR-MultiFrontend \
+  --dataset /path/to/bench-data/TianchenIR-MultiFrontend \
   --case vector_mul \
-  --tilelang-root /home/wwq/.venvs/tilelang018/lib/python3.10/site-packages/tilelang \
+  --tilelang-root /path/to/site-packages/tilelang \
   --model "$OPENAI_MODEL"
 ```
 
 真实 Kernel 测试使用 `intentlift run`。`intentlift describe` 读取输入合同。`intentlift validate --dsl /path/to/output.intent.py` 独立复验已有产物。三个命令使用同一组 `--dataset`、`--case` 与 `--tilelang-root` 参数。`--clang`、`--cuda-path`、`--nvcc` 可显式指定。`--run-root` 选择临时工作目录的父目录，运行结束自动清理。
 
 默认在 CUDA 上执行生成的 DSL。使用 `--dsl-backend cpu` 可选择内置检验器的原生 CPU 执行路径。原始 CUDA 仍在 GPU 执行，两侧使用同一份独立高精度参考。
+
+内置检验支持 `I.sin(x)`、`I.cos(x)` 和 `I.log2(x)` 的 FP32 成员计算。正弦和余弦的固定验证条件包含象限边界和大幅值角度。
 
 编译、候选和检验在系统临时目录完成，会话结束后清理。验证通过的 DSL 在返回 JSON 的 `dsl` 字段中。`--output` 可将成品存到指定的仓库外路径。
 
@@ -62,7 +64,7 @@ Claude Code 可使用 ANTHROPIC_BASE_URL 配置其兼容网关；Gemini 支持 G
 ```bash
 python -m pip install -e '.[all-agents]'
 intentlift agents
-intentlift run --dataset /path/to/Dataset/TianchenIR-MultiFrontend \
+intentlift run --dataset /path/to/bench-data/TianchenIR-MultiFrontend \
   --case vector_sub --tilelang-root /path/to/site-packages/tilelang \
   --agent-backend codex
 ```
@@ -89,14 +91,16 @@ CLI 使用独立临时 HOME 和只读文件系统，原项目、Bench 和参考�
   "mcpServers": {
     "intentlift": {
       "command": "/path/to/venv/bin/intentlift-agent-mcp",
-      "args": ["--dataset", "/path/to/Dataset/TianchenIR-MultiFrontend",
+      "args": ["--dataset", "/path/to/bench-data/TianchenIR-MultiFrontend",
                "--case", "vector_sub", "--tilelang-root", "/path/to/site-packages/tilelang"]
     }
   }
 }
 ```
 
-提供 task_context、inspect、read_file、propose_changes、compile、validate、stop 七个工具。客户端先读取 task_context 获取同一先验知识与实际输入。`propose_changes` 提交一组实际变更后，由宿主自动重新编译并检验。正常编译和检验通过时无需修改。
+提供 `task_context`、`inspect`、`read_file`、`propose_changes`、`compile`、`validate` 和 `stop` 七个工具。MCP 初始化提供核心规则。`task_context` 提供实际 CUDA、失败信息和 `rules_path`，客户端可用 `read_file` 按路径读取规则和专项知识。`propose_changes` 提交实际变更后，由宿主自动重新编译并检验。正常编译和检验通过时直接返回结果。
+
+失败结果的 `kind`、`message` 以及适用时的 `stage`、`diagnostic_code` 位于顶层，操作数、行号和其他具体诊断位于 `details`。`no_progress` 的 `last_failure` 使用相同结构。
 
 同一 CLI 也支持 run --agent-backend mcp：需要修复时切换为 stdio 工具服务，最终摘要写 stderr，stdout 只传 MCP 消息。独立 MCP 入口更适合客户端的固定配置。连接结束后临时会话清理，不留下认证副本、轨迹或运行目录。
 
@@ -130,6 +134,6 @@ FP32 RMSNorm 支持已检查的行内平方和及 256 位向量读写。编译�
 
 单块单 tile 的 FlashAttention 路径检查共享暂存、异步拷贝及同步顺序，恢复四维 Q/K/V 和输出视图。计算保留 f32 点积与归一化、权重先转为 f16 的舍入点及 f16 输出。已实测的形状为 `(1, 1, 64, 64)`。多块或多 tile 注意力、因果遮罩、动态形状、其他低精度运算及 FP64 仍待扩充。
 
-内置检验器按 Dataset 的固定形状和类型独立分配两侧缓冲区。原始 CUDA 与输出 DSL 分别与同一份独立高精度参考比较，全部达标才通过。浮点按合同使用容差，整数、索引及要求精确的值采用精确比较。浮点的 NaN 位置与无穷符号必须符合参考，正负零按数值相等。含 f16 输入时追加有限次正规数条件，配对选择追加并列值条件。
+内置检验器按 Bench 随包提供的固定形状和类型独立分配两侧缓冲区。原始 CUDA 与输出 DSL 分别与同一份独立高精度参考比较，全部达标才通过。浮点按合同使用容差，整数、索引及要求精确的值采用精确比较。浮点的 NaN 位置与无穷符号必须符合参考，正负零按数值相等。含 f16 输入时追加有限次正规数条件，配对选择追加并列值条件。
 
 当前状态、必要修改结论和实际测试结果统一维护在 [进度记录](PROGRESS.md)。中间文件使用后清理，记录不依赖历史运行文件。

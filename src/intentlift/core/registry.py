@@ -38,7 +38,7 @@ class Registry:
         self.binary[cuda] = {"intent": intent, "spelling": spelling, "component": self.owner}
 
     def plan(self, pipeline):
-        current = "cuda_request"
+        current = "cuda_ast"
         stages = []
         for name in pipeline:
             require(name in self.stages, f"unregistered stage {name}", "extension_invalid")

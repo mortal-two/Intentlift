@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import numpy as np
+from ..core.errors import LiftError
 from ..core.sandbox import CODE_ROOTS
 from .cases import inputs, STORAGE_DTYPES
 from .cuda import CudaProgram
@@ -103,11 +104,15 @@ def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
     (work / 'generated.intent.py').write_bytes(artifact)
     source_digest = hashlib.sha256(artifact).hexdigest()
     source = artifact.decode()
-    if dsl_backend == 'cpu':
-        from .cpu import CpuProgram
-        dsl = CpuProgram(source, contract, work)
-    else:
-        dsl = DslProgram(source, contract, work, nvcc)
+    try:
+        if dsl_backend == 'cpu':
+            from .cpu import CpuProgram
+            dsl = CpuProgram(source, contract, work)
+        else:
+            dsl = DslProgram(source, contract, work, nvcc)
+    except LiftError as exc:
+        exc.details.setdefault('stage', 'intentdsl.prepare')
+        raise
     cuda = None
     records = []
     try:
@@ -165,6 +170,7 @@ def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
               'device': torch.cuda.get_device_name(), 'cuda_arch': cuda.arch, 'evidence': str(work)}
     if kind != 'pass':
         side = 'CUDA' if kind == 'source_result_mismatch' else 'generated DSL'
-        result['message'] = f'{side} exceeded the independent reference accuracy contract'
+        result.update(LiftError(kind, f'{side} exceeded the independent reference accuracy contract',
+                                stage='validation.compare').record())
     (work / 'report.json').write_text(json.dumps(result, indent=2))
     return result

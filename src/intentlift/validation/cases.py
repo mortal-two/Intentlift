@@ -1,4 +1,4 @@
-"""Trusted external CUDA snapshots and fixed validation conditions."""
+"""Trusted bundled CUDA snapshots and fixed validation conditions."""
 import hashlib
 import json
 import math
@@ -50,11 +50,11 @@ def describe(dataset, case, tilelang_root):
     root = Path(dataset).resolve()
     source = (root / "cuda/generated" / (case + ".cu")).resolve()
     require(source.parent == root / "cuda/generated", "case must be a direct Dataset entry")
-    require(source.is_file() and source.with_suffix('.json').is_file(), "Dataset CUDA source/metadata missing", "environment_failure")
+    require(source.is_file() and source.with_suffix('.json').is_file(), "Bundled CUDA source/metadata missing", "environment_failure")
     metadata = json.loads(source.with_suffix('.json').read_text())
     cuda_bytes = source.read_bytes()
     digest = hashlib.sha256(cuda_bytes).hexdigest()
-    require(digest == metadata["cuda_sha256"], "Dataset source digest differs from its fixed metadata")
+    require(digest == metadata["cuda_sha256"], "Bundled source digest differs from its fixed metadata")
     abi = metadata["cuda_abi"]["parameters"]
     require(all(p["dtype"] in STORAGE_DTYPES
                 and p["kind"] == "pointer" and 1 <= len(p["shape"]) <= 4

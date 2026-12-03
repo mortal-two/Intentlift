@@ -73,13 +73,11 @@ class MiniSweBackend:
             def serialize(self):
                 return {}
 
-        context = host.context()
         agent = DefaultAgent(Model(), Environment(), system_template='{{ instructions }}',
                              instance_template='{{ task }}', step_limit=0, cost_limit=0,
                              wall_time_limit_seconds=0, max_consecutive_format_errors=0, output_path=None)
         try:
-            agent.run(task=json.dumps({k: v for k, v in context.items() if k != 'instructions'}),
-                      instructions=context['instructions'])
+            agent.run(task=json.dumps(host.context()), instructions=host.instructions())
             return {'agent_api_calls': transport.calls, 'agent_controller': 'mini-swe-agent'}
         finally:
             transport.client.close()

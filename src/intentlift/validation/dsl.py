@@ -10,6 +10,7 @@ import importlib.util
 import math
 from pathlib import Path
 import struct
+from ..core.dsl_output import view_dimension
 from ..core.errors import LiftError
 from .errors import require
 
@@ -20,12 +21,12 @@ def attr(node, owner, name=None):
 
 
 def dimension(node, axis, names, shapes, output_shape):
-    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-            and node.func.attr == 'dim' and isinstance(node.func.value, ast.Name)
-            and node.func.value.id in names and len(node.args) == 1 and not node.keywords
-            and isinstance(node.args[0], ast.Constant) and type(node.args[0].value) is int
-            and node.args[0].value == axis and len(shapes[names[node.func.value.id]]) > axis
-            and shapes[names[node.func.value.id]][axis] == output_shape[axis])
+    reference = view_dimension(node)
+    if reference is None:
+        return False
+    view, dimension_axis = reference
+    return (view in names and dimension_axis == axis and len(shapes[names[view]]) > axis
+            and shapes[names[view]][axis] == output_shape[axis])
 
 
 def f32_literal(node):
@@ -146,6 +147,8 @@ def ordered_accumulator(body, namespace, views, coordinates, widths, output_shap
 
 
 def lower(source, contract, scalar=False, cpu=False):
+    from .ordered import OrderedKernel, POSITIONAL_UNARY_MATH
+
     try:
         module = ast.parse(source)
     except SyntaxError as exc:
@@ -183,7 +186,6 @@ def lower(source, contract, scalar=False, cpu=False):
         modes[arg.arg] = parameter['mode']
         shapes.append(dims)
     if scalar or cpu:
-        from .ordered import OrderedKernel
         views = {name: contract['parameters'][i] for name, i in names.items()}
         return OrderedKernel(namespace, fn, views).lower(cpu=cpu)
     outputs = [i for i, p in enumerate(contract['parameters']) if p['mode'] != 'input']
@@ -254,6 +256,11 @@ def lower(source, contract, scalar=False, cpu=False):
             require(len(node.args) == 1 and not node.keywords,
                     'expected one f32 literal argument', 'generated_program_invalid')
             return f'ct.full({widths}, {f32_literal(node.args[0])}, ct.float32)'
+        if isinstance(node, ast.Call) and attr(node.func, namespace) and node.func.attr in POSITIONAL_UNARY_MATH:
+            name = node.func.attr
+            require(len(node.args) == 1 and not node.keywords,
+                    f'{name} requires one positional f32 operand', 'generated_program_invalid')
+            return f'ct.{name}({expression(node.args[0])})'
         if isinstance(node, ast.IfExp):
             return f'ct.where({predicate(node.test)}, {expression(node.body)}, {expression(node.orelse)})'
         if isinstance(node, ast.BinOp) and type(node.op) in operators:

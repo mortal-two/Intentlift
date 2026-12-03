@@ -22,4 +22,4 @@ intentlift-agent-mcp = "intentlift.agents.mcp_bridge:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-intentlift = ["extensions/pipeline.json", "knowledge/compiler.md", "validation/*.json"]
+intentlift = ["extensions/pipeline.json", "knowledge/*.md", "validation/*.json"]

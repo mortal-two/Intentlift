@@ -9,6 +9,10 @@ from .errors import require
 from .registry import Registry
 
 
+CUDA_FRONTEND = {"name": "cuda.parse", "consumes": "cuda_request",
+                 "produces": "cuda_ast", "component": "core/cuda_input.py"}
+
+
 def load_registry(extension_root):
     root = Path(extension_root).resolve()
     # A candidate imports its own helper modules, never the official copies.
@@ -23,16 +27,21 @@ def load_registry(extension_root):
         if path.name.startswith("_"):
             continue
         module = importlib.import_module("." + path.stem, namespace)
+        register = getattr(module, "register", None)
+        require(callable(register), "extension component must provide register(registry)",
+                "extension_invalid", stage="extensions.load", component=path.name,
+                diagnostic_code="missing_extension_registration")
         registry.owner = path.name
-        module.register(registry)
+        register(registry)
     registry.owner = None
     pipeline = json.loads((root / "pipeline.json").read_text())
-    require(isinstance(pipeline, list) and pipeline and all(isinstance(x, str) for x in pipeline),
-            "pipeline must be a nonempty stage list", "extension_invalid")
-    registry.plan(pipeline)
+    require(isinstance(pipeline, list) and len(pipeline) > 1 and all(isinstance(x, str) for x in pipeline)
+            and pipeline[0] == CUDA_FRONTEND["name"] and CUDA_FRONTEND["name"] not in registry.stages,
+            "pipeline must start with the protected CUDA frontend", "extension_invalid")
+    registry.plan(pipeline[1:])
     return registry, pipeline
 
 
-def compile_request(request, extension_root):
+def compile_request(parsed, extension_root):
     registry, pipeline = load_registry(extension_root)
-    return registry.execute(pipeline, request, request)
+    return registry.execute(pipeline[1:], parsed, parsed["contract"])

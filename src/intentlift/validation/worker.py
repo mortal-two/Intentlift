@@ -23,7 +23,7 @@ def main():
     except LiftError as exc:
         result = exc.record()
     except Exception as exc:
-        result = {'ok': False, 'kind': 'validation_failure', 'message': f'{type(exc).__name__}: {exc}'}
+        result = LiftError('validation_failure', f'{type(exc).__name__}: {exc}').record()
     print(json.dumps(result, allow_nan=False))
     return 0 if result['ok'] else 1
 

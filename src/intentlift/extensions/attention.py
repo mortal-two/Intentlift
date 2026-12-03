@@ -1,9 +1,9 @@
 """Checked lifting of a single-tile staged attention schedule."""
 import itertools
 import math
-from pathlib import Path
 
 from intentlift.core.errors import LiftError, require
+from ._cuda_ast import source_spelling
 
 
 def children(node):
@@ -22,9 +22,8 @@ def walk(node):
 
 class Schedule:
     """Canonical AST projection with lexical declaration identities."""
-    def __init__(self, identities, source):
+    def __init__(self, identities):
         self.identities = identities
-        self.source = source
         self.loop_depth = 0
 
     def node(self, node):
@@ -55,11 +54,8 @@ class Schedule:
                     template = node.get("foundReferencedDecl", {})
                     require(template.get("kind") == "FunctionTemplateDecl",
                             "expected a resolved async copy helper")
-                    limit = node["range"]["begin"]["offset"]
-                    end = node["range"]["end"]
-                    raw = self.source[limit:end["offset"] + end["tokLen"]]
                     expect = b"tl::cp_async_gs<16>" if name == "cp_async_gs" else b"tl::cp_async_wait<0>"
-                    require(b"".join(raw.split()) == expect, "unexpected async copy width or wait group")
+                    require(source_spelling(node) == expect, "unexpected async copy width or wait group")
                 return name
             require(declaration["id"] in self.identities, "unknown reference in attention schedule")
             return self.identities[declaration["id"]]
@@ -242,7 +238,6 @@ def capture(parsed, context, registry):
     require(len(floats) == 2, "attention rescale requires explicit f32 coefficients")
     scale = float(floats[0]["value"])
     require(math.isfinite(scale) and scale > 0, "attention scale must be positive and finite")
-    source = Path(contract["source"]).read_bytes()
     best = None
 
     for q, k, v in itertools.permutations(inputs):
@@ -267,7 +262,7 @@ def capture(parsed, context, registry):
                         for d in locals_[9:]), "attention locals have unexpected initializers")
         identities = {d["id"]: label for d, label in zip(locals_, labels)}
         identities.update({declarations[i]["id"]: role for i, role in zip((q, k, v, out), ("Q", "K", "V", "O"))})
-        normalizer = Schedule(identities, source)
+        normalizer = Schedule(identities)
         expected = expected_schedule(rows, keys, depth, features, lanes, repr(scale))
         for i, (stmt, target) in enumerate(zip(statements[len(labels):], expected), start=len(labels)):
             observed = normalizer.node(stmt)

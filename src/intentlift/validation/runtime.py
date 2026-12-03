@@ -9,6 +9,9 @@ from ..core.errors import LiftError, require
 from ..core.sandbox import SOURCE_ROOT
 
 
+REPAIRABLE_OUTPUT_DIAGNOSTICS = {'parallel_literal_extent', 'f16_unary_negation', 'ordered_if_statement'}
+
+
 class RuntimeValidator:
     def __init__(self, dataset, case, tilelang_root, nvcc, dsl_backend='cuda'):
         from .cases import describe
@@ -38,14 +41,17 @@ class RuntimeValidator:
     def architecture(self):
         result = self.invoke('architecture')
         if not result['ok']:
-            raise LiftError(result['kind'], result['message'])
+            raise LiftError.from_record(result)
         return result['arch']
 
-    def validate(self, dsl, work):
+    def validate(self, dsl, work, *, generated=False):
         dsl = Path(dsl).resolve(strict=True)
         artifact_sha256 = hashlib.sha256(dsl.read_bytes()).hexdigest()
         result = self.invoke('validate', contract=self.contract, dsl=str(dsl), work=str(work),
                              nvcc=self.nvcc, dsl_backend=self.dsl_backend)
+        if (generated and result.get('kind') == 'bench_unsupported'
+                and result.get('diagnostic_code') in REPAIRABLE_OUTPUT_DIAGNOSTICS):
+            result['kind'] = 'generated_program_invalid'
         if result['ok']:
             original = self.contract['validation']
             conditions = result.get('conditions', [])

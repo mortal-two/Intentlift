@@ -19,7 +19,7 @@ REFERENCE_PROJECTS = tuple(Path.home() / name for name in ('Intent', 'compilerin
 CODE_ROOTS = (ROOT, Path.home() / 'Intentlift', *REFERENCE_PROJECTS)
 
 
-def compiler_worker(request):
+def run_worker(request, inputs):
     if not shutil.which("bwrap"):
         raise LiftError("infrastructure_failure", "bubblewrap required; no unsafe fallback")
     command = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev",
@@ -28,9 +28,7 @@ def compiler_worker(request):
                "--die-with-parent", "--new-session", "--clearenv"]
     # Host temporary inputs would otherwise be hidden by the private /tmp.
     temporary_root = Path('/tmp').resolve()
-    inputs = [sys.prefix, SOURCE_ROOT, request.get('extension_root'), request.get('source'),
-              *request.get('include_dirs', []), *request.get('force_includes', [])]
-    for name in dict.fromkeys(value for value in inputs if value):
+    for name in dict.fromkeys([sys.prefix, SOURCE_ROOT, *inputs]):
         path = Path(name).resolve(strict=True)
         if path != temporary_root and path.is_relative_to(temporary_root):
             command += ['--ro-bind', str(path), str(path)]
@@ -40,14 +38,33 @@ def compiler_worker(request):
     for name, value in env.items():
         command += ["--setenv", name, value]
     command += [sys.executable, "-m", "intentlift.core.worker"]
-    extension_root = Path(request['extension_root']).resolve(strict=True)
-    with extension_lock(extension_root):
-        compiled_from = fingerprint(extension_root)
-        completed = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True)
+    completed = subprocess.run(command, input=json.dumps(request), text=True, capture_output=True)
     if completed.returncode:
         raise LiftError("infrastructure_failure", "compiler sandbox failed", diagnostic=completed.stderr[-2000:])
     try:
-        result = json.loads(completed.stdout)
-        return {**result, 'compiler_sha256': compiled_from}
+        return json.loads(completed.stdout)
     except ValueError as exc:
         raise LiftError("extension_invalid", "compiler worker did not return valid JSON") from exc
+
+
+def compiler_worker(request, *, diagnose_source=False):
+    extension_root = Path(request['extension_root']).resolve(strict=True)
+    destination = {'extension_root': str(extension_root)}
+    with extension_lock(extension_root):
+        compiled_from = fingerprint(extension_root)
+        if request.get('action') == 'inspect':
+            result = run_worker({'action': 'inspect', **destination}, [extension_root])
+        else:
+            frontend = {key: request[key] for key in ('source', 'source_sha256', 'entry', 'clang',
+                        'cuda_path', 'arch', 'include_dirs', 'grid', 'block', 'shared_mem', 'parameters')}
+            frontend['force_includes'] = request.get('force_includes', [])
+            parsed = run_worker({'action': 'parse', 'input': frontend},
+                                [frontend['source'], frontend['clang'], *frontend['include_dirs'],
+                                 *frontend['force_includes']])
+            result = (run_worker({'parsed': parsed['parsed'], **destination}, [extension_root])
+                      if parsed.get('ok') else parsed)
+            if diagnose_source and parsed.get('ok') and result.get('kind') == 'capability_missing':
+                from .cuda_input import describe_structure
+
+                result.setdefault('details', {})['input_structure'] = describe_structure(parsed['parsed']['function'])
+    return {**result, 'compiler_sha256': compiled_from}

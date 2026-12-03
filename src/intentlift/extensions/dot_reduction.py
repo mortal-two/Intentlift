@@ -2,7 +2,7 @@
 import copy
 import traceback
 from intentlift.core.errors import require
-from . import grid_stride_pointwise, staged_unroll
+from . import grid_stride_pointwise, staged_unroll, global_tile_copy, _warp_float_conversion
 from . import _dot_reduction as helper
 from ._cuda_ast import children
 
@@ -18,6 +18,8 @@ def dot_require(condition,message,*args,**kwargs):
 helper.require=dot_require
 
 def capture(parsed, context, registry):
+    warp=_warp_float_conversion.capture(parsed,context,registry)
+    if warp is not None:return warp
     fn=parsed['function']; body=next(x for x in children(fn) if x['kind']=='CompoundStmt')
     statements=children(body)
     if len(statements)==9 and all(x['kind']=='DeclStmt' for x in statements[:5]):
@@ -53,6 +55,8 @@ def capture(parsed, context, registry):
         try:result=helper.capture(clean)
         except KeyError:require(False,'dot AST diagnostic: '+traceback.format_exc()[-1100:])
         if result is not None:return result
+    copied=global_tile_copy.capture(parsed,context,registry)
+    if copied is not None:return copied
     staged=staged_unroll.capture(parsed,context,registry)
     if staged is not None:return staged
     return grid_stride_pointwise.capture(parsed,context,registry)

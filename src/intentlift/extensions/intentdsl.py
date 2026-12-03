@@ -1,5 +1,6 @@
 """Emit author-language source from the checked logical member representation."""
 import ast
+from intentlift.core.dsl_output import parallel_headers
 from intentlift.core.errors import require
 
 
@@ -98,7 +99,7 @@ def emit(program, context, registry):
         width = expression["width"]
         epsilon = expression["epsilon"]
         lines.extend([
-            f"    for row, col in I.parallel(({out}.dim(0), {out}.dim(1))):",
+            *parallel_headers(out, indices, grouped=True),
             "        square_sum = I.cast(0.0, I.f32)",
             f"        for k in I.static_range({width}):",
             f"            value = {source}[row, k]",
@@ -108,9 +109,7 @@ def emit(program, context, registry):
             f"        {out}[row, col] = {source}[row, col] * scale",
         ])
         return "\n".join(lines) + "\n"
-    for axis, index in enumerate(indices):
-        indent = "    " * (axis + 1)
-        lines.append(f"{indent}for {index} in I.parallel({out}.dim({axis})):")
+    lines.extend(parallel_headers(out, indices))
     indent = "    " * (rank + 1)
     if expression["op"] == "segmented_scan":
         source = f"arg{expression['source']}"

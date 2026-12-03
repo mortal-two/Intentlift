@@ -54,8 +54,7 @@ class CliBackend:
         server = {'command': sys.executable, 'args': ['-m', 'intentlift.agents.mcp_bridge'],
                   'env': {'LIFT_AGENT_SOCKET': str(broker.path), 'PYTHONPATH': python_path(),
                           'PYTHONDONTWRITEBYTECODE': '1'}}
-        instructions = host.context()['instructions'] + '\nUse only the intentlift MCP tools. Native edits and shell commands are not the compiler modification path.'
-        arguments = self.prepare(host, home, server, instructions)
+        arguments = self.prepare(host, home, server, host.instructions())
         env = self.environment(home)
         command = ['bwrap', '--ro-bind', '/', '/', '--dev', '/dev', '--proc', '/proc',
                    '--tmpfs', str(Path('/tmp').resolve()), '--unshare-pid', '--cap-drop', 'ALL',

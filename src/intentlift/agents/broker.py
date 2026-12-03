@@ -48,8 +48,9 @@ class ToolBroker:
     def dispatch(self, request):
         if request.get('method') == 'list':
             return TOOLS
-        if request.get('method') == 'context':
-            return self.host.context()
+        if request.get('method') == 'instructions':
+            return ('Use the compiler rules provided by the CLI. '
+                    'Retrieve them with read_file("knowledge/compiler.md") when needed.')
         require(request.get('method') == 'call', 'unknown broker method', 'agent_protocol_failure')
         return self.host.invoke(request['name'], request.get('arguments', {}))
 
@@ -75,5 +76,6 @@ def rpc(path, request):
     response = json.loads(raw)
     if not response.get('ok'):
         error = response.get('error', {})
-        raise LiftError(error.get('kind', 'agent_protocol_failure'), error.get('message', 'tool host rejected request'))
+        raise LiftError.from_record(error, default_kind='agent_protocol_failure',
+                                    default_message='tool host rejected request')
     return response['result']

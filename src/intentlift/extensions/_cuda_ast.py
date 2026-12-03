@@ -147,20 +147,46 @@ def subscript(node):
     base, index = children(node)
     return unwrap(base), index
 
+def callee_declaration(reference):
+    """Read the function binding independently of its source spelling."""
+    declaration = reference.get("referencedDecl", {})
+    require(reference.get("kind") == "DeclRefExpr"
+            and declaration.get("kind") in {"FunctionDecl", "CXXMethodDecl"}
+            and isinstance(declaration.get("name"), str) and declaration["name"],
+            "expected a resolved CUDA function declaration",
+            diagnostic_code="cuda_callee_unresolved", node_kind=reference.get("kind"),
+            declaration_kind=declaration.get("kind"), cast_kind=reference.get("castKind"),
+            reference_name=declaration.get("name") or reference.get("name"))
+    return declaration
+
+
 def callee(node):
-    require(node["kind"] == "CallExpr" and children(node), "expected a CUDA intrinsic call")
-    function, *args = children(node)
-    require(function["kind"] == "ImplicitCastExpr" and len(children(function)) == 1,
-            "expected a direct CUDA function call")
+    operands = children(node)
+    require(node.get("kind") in {"CallExpr", "CXXOperatorCallExpr"} and operands,
+            "expected a direct CUDA call", diagnostic_code="cuda_call_expected",
+            node_kind=node.get("kind"))
+    function, *args = operands
+    require(function.get("kind") == "ImplicitCastExpr" and len(children(function)) == 1,
+            "expected a direct CUDA function call", diagnostic_code="cuda_call_indirect",
+            node_kind=node["kind"], callee_node_kind=function.get("kind"),
+            cast_kind=function.get("castKind"),
+            argument_types=[qual_type(arg) for arg in args])
     reference = children(function)[0]
-    require(reference["kind"] == "DeclRefExpr", "expected a direct CUDA callee")
+    callee_declaration(reference)
     return reference, args
 
-def source_spelling(node, original):
-    begin, end = (node["range"][key] for key in ("begin", "end"))
-    require("offset" in begin and "offset" in end and "tokLen" in end,
-            "CUDA template must have an explicit source spelling")
-    return b"".join(original[begin["offset"]:end["offset"] + end["tokLen"]].split())
+
+def source_spelling(node):
+    declaration = callee_declaration(node)
+    spelling = node.get("spelling")
+    require(isinstance(spelling, str) and spelling,
+            "resolved CUDA callee lacks explicit source spelling",
+            diagnostic_code="cuda_callee_spelling_missing", node_kind=node.get("kind"),
+            callee=declaration["name"], declaration_kind=declaration["kind"],
+            declaration_type=qual_type(declaration), macro_expanded=node.get("macro_expanded", False),
+            required="qualified name or template arguments")
+    return spelling.encode("latin-1")
+
 
 def guard(node, lanes, block=None):
     if node["kind"] != "IfStmt":

@@ -15,7 +15,7 @@ async def serve_async(dispatch):
     except ImportError as exc:
         raise LiftError('configuration_failure', 'install intentlift[mcp] for MCP and CLI backends') from exc
     tools = dispatch({'method': 'list'})
-    context = dispatch({'method': 'context'})
+    instructions = dispatch({'method': 'instructions'})
 
     async def list_tools(ctx, params):
         return types.ListToolsResult(tools=[types.Tool(name=tool['name'], description=tool['description'],
@@ -33,7 +33,7 @@ async def serve_async(dispatch):
                                     structuredContent=result, isError=not result.get('ok', False))
 
     schemas = {tool['name']: tool['parameters'] for tool in tools}
-    server = Server('intentlift', instructions=context['instructions'], on_list_tools=list_tools,
+    server = Server('intentlift', instructions=instructions, on_list_tools=list_tools,
                     on_call_tool=call_tool, get_tool_input_schema=lambda name: schemas.get(name))
     async with stdio_server() as (read, write):
         await server.run(read, write, server.create_initialization_options())

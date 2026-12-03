@@ -2,7 +2,6 @@
 import itertools
 import math
 import operator
-from pathlib import Path
 import re
 
 from intentlift.core.errors import require
@@ -135,11 +134,9 @@ def capture(parsed, context, registry):
         child["kind"] == "CUDASharedAttr" for child in children(shared)), "expected shared stencil staging")
     scratch = contract["shared_mem"] // 2
     require(scratch > 0, "missing stencil shared allocation")
-    original = Path(contract["source"]).read_bytes()
-
     def helper(stmt, name):
         function, arguments = callee(stmt)
-        require(source_spelling(function, original) == name and not arguments,
+        require(source_spelling(function) == name and not arguments,
                 "stencil async or block synchronization does not match")
     helper(commit, b"tl::cp_async_commit")
     helper(wait, b"tl::cp_async_wait<0>")
@@ -170,7 +167,7 @@ def capture(parsed, context, registry):
             require(len(children(value)) == 1 and not value.get("storageClass"), "expected initialized copy predicate")
             locals_.append((value["id"], index(children(value)[0])))
         function, args = callee(parts[-1])
-        match = re.fullmatch(rb"tl::cp_async_gs(_conditional)?<(4|8|16)>", source_spelling(function, original))
+        match = re.fullmatch(rb"tl::cp_async_gs(_conditional)?<(4|8|16)>", source_spelling(function))
         require(match is not None, "unrecognized shared memory copy")
         conditional, width = bool(match[1]), int(match[2]) // 2
         require(len(args) == 2 + int(conditional), "unexpected async copy parameters")

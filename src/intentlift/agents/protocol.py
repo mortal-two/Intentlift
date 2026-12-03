@@ -24,8 +24,7 @@ def arguments(raw):
 
 
 def tool_loop(host, transport):
-    context = host.context()
-    transport.start(context['instructions'], {k: v for k, v in context.items() if k != 'instructions'})
+    transport.start(host.instructions(), host.context())
     while host.accepted is None and host.stopped is None:
         turn = transport.next_turn()
         if not turn.calls:

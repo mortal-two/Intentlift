@@ -7,7 +7,7 @@ import sys
 import tempfile
 from .host import AgentHost, TOOLS, REPAIR_KINDS
 from .context import prepare_request
-from ..core.errors import LiftError
+from ..core.errors import LiftError, failure_diagnostic
 from ..validation.runtime import RuntimeValidator
 
 
@@ -15,8 +15,8 @@ def dispatch_for(host):
     def dispatch(request):
         if request['method'] == 'list':
             return TOOLS
-        if request['method'] == 'context':
-            return host.context()
+        if request['method'] == 'instructions':
+            return host.instructions()
         return host.invoke(request['name'], request.get('arguments', {}))
     return dispatch
 
@@ -51,13 +51,16 @@ def standalone():
             host.needs_repair = False
             initial = host.validate()
             if not initial.get('ok') and initial.get('kind') not in REPAIR_KINDS:
-                raise LiftError(initial['kind'], initial.get('message', 'compiler unavailable'))
+                raise LiftError.from_record(initial, default_message='compiler unavailable')
             host.needs_repair = not initial.get('ok')
             host.failure = {k: v for k, v in initial.items() if k not in {'dsl', 'dsl_path'}}
             from .mcp_bridge import serve
             serve(dispatch_for(host))
             result = host.accepted or host.stopped or {'ok': False, 'kind': 'client_disconnected'}
             summary = {'ok': result['ok'], 'kind': result.get('kind'), 'agent_tool_calls': host.tool_calls}
+            if not result['ok']:
+                summary.update(failure_diagnostic(result))
+            summary.update({key: result[key] for key in ('stop_trigger', 'last_failure') if key in result})
         summary['temporary_artifacts_removed'] = not Path(temporary).exists()
         print(json.dumps(summary), file=sys.stderr)
         return 0

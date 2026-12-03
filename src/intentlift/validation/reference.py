@@ -1,4 +1,4 @@
-"""Independent CPU reference semantics for the verified Dataset snapshots."""
+"""Independent CPU reference semantics for the verified bundled snapshots."""
 from dataclasses import dataclass
 import json
 from pathlib import Path

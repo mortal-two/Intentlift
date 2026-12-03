@@ -1,6 +1,5 @@
 """Lift an ordered float32 RMS reduction with checked packed readback."""
 import math
-from pathlib import Path
 
 from intentlift.core.errors import require
 from ._cuda_ast import (
@@ -38,17 +37,17 @@ def packed_component(node, storage, outer, inner):
             "packed RMS loop moves a value between vector lanes or uses a different vector")
 
 
-def intrinsic(node, name, result_type, arity, original):
+def intrinsic(node, name, result_type, arity):
     node = unwrapped_call(node)
     function, args = callee(node)
     require(qual_type(node) == result_type and len(args) == arity
-            and source_spelling(function, original) == name,
+            and source_spelling(function) == name,
             "unexpected RMS arithmetic or vector intrinsic", expected=name.decode())
     return args
 
 
-def scale_epsilon(node, acc, width, original):
-    value, = intrinsic(node, b"rsqrtf", "float", 1, original)
+def scale_epsilon(node, acc, width):
+    value, = intrinsic(node, b"rsqrtf", "float", 1)
     value = unwrap(value)
     require(value["kind"] == "BinaryOperator" and value.get("opcode") == "+" and qual_type(value) == "float",
             "RMS scale must add epsilon before rsqrtf")
@@ -114,7 +113,6 @@ def capture(parsed, context, registry):
             and square.get("opcode") == "*" and qual_type(square) == "float",
             "RMS must accumulate the ordered square of each input")
 
-    original = Path(contract["source"]).read_bytes()
     active, guarded = guard(output_guard, lanes)
     require(len(guarded) == 1 and len(active) == rows, "expected only one output owner per RMS row")
     tile, tiles, block = ordered_body(guarded[0])
@@ -126,8 +124,8 @@ def capture(parsed, context, registry):
     default, = children(dest)
     require(default["kind"] == "CXXConstructExpr" and not children(default),
             "RMS output vector has an unexpected initializer")
-    load_addr, = intrinsic(children(loaded)[0], b"tl::load_global_256", PACK, 1, original)
-    store_addr, stored_value = intrinsic(block[-1], b"tl::store_global_256", "void", 2, original)
+    load_addr, = intrinsic(children(loaded)[0], b"tl::load_global_256", PACK, 1)
+    store_addr, stored_value = intrinsic(block[-1], b"tl::store_global_256", "void", 2)
     require(ref_is(unwrap(stored_value), dest["id"]), "RMS store must write the multiplied vector")
     load_base, load_idx = vector_pointer(address_operand(load_addr), PACK)
     store_base, store_idx = vector_pointer(address_operand(store_addr), PACK)
@@ -136,14 +134,14 @@ def capture(parsed, context, registry):
             and slots.get(store_base["referencedDecl"]["id"]) == output,
             "RMS vector load or store targets a different view")
 
-    packs = intrinsic(children(scale)[0], b"make_ulonglong4", PACK, 4, original)
+    packs = intrinsic(children(scale)[0], b"make_ulonglong4", PACK, 4)
     epsilons = []
     for pack in packs:
         cast = operand(pack, "UnaryOperator", "unsigned long long", opcode="*")
         address = operand(cast, "CStyleCastExpr", "unsigned long long *", cast="BitCast")
         temporary = operand(address, "UnaryOperator", "float2 *", opcode="&")
-        pair = intrinsic(temporary, b"make_float2", "float2", 2, original)
-        epsilons.extend(scale_epsilon(lane, acc_id, width, original) for lane in pair)
+        pair = intrinsic(temporary, b"make_float2", "float2", 2)
+        epsilons.extend(scale_epsilon(lane, acc_id, width) for lane in pair)
     require(len(set(epsilons)) == 1, "RMS epsilon varies between lanes of one packed vector")
 
     for stmt, (outer, inner) in zip(block[3:-1], PACK_MEMBERS):
