@@ -5,6 +5,7 @@ import math
 from ..core.dsl_output import dimension_expression, view_dimension
 from ..core.errors import LiftError
 from .errors import require
+from .math_ops import MATH_OPERATIONS, call_location, check_math_call
 
 
 TYPES = {'f16': '__half', 'bf16': '__nv_bfloat16', 'f32': 'float', 'i8': 'int8_t',
@@ -14,10 +15,6 @@ BINARY = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/'}
 NARROW_BINARY = {ast.Add: '__hadd', ast.Mult: '__hmul'}
 INDEX_OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.FloorDiv: '/', ast.Mod: '%'}
 COMPARE = {ast.Lt: '<', ast.LtE: '<=', ast.Gt: '>', ast.GtE: '>=', ast.Eq: '==', ast.NotEq: '!='}
-POSITIONAL_UNARY_MATH = {'sin': 'sinf', 'cos': 'cosf', 'log2': 'log2f'}
-UNARY_MATH = {'exp2': 'exp2f', 'exp': 'expf', 'log': 'logf', 'rsqrt': 'rsqrtf', 'sqrt': 'sqrtf',
-              **POSITIONAL_UNARY_MATH}
-MATH_FLAGS = {'approximate', 'flush_to_zero'}
 FLOAT_CASTS = {('f16', 'f32'): '__half2float', ('f32', 'f16'): '__float2half_rn',
                ('bf16', 'f32'): '__bfloat162float', ('f32', 'bf16'): '__float2bfloat16_rn'}
 
@@ -31,6 +28,7 @@ class OrderedKernel:
         self.values = {}
         self.written = set()
         self.lines = []
+        self.indent = 1
         self.serial_depth = 0
         self.counter = 0
 
@@ -39,7 +37,7 @@ class OrderedKernel:
                 and node.value.id == self.namespace and node.attr == name)
 
     def emit(self, text):
-        self.lines.append('    ' * (1 + self.serial_depth) + text)
+        self.lines.append('    ' * self.indent + text)
 
     def fresh(self):
         self.counter += 1
@@ -77,9 +75,27 @@ class OrderedKernel:
                 return code, bounds
         if isinstance(node, ast.Constant) and type(node.value) is int and 0 <= node.value < (1 << 31):
             return str(node.value), (node.value, node.value)
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub) and self.index(node.operand) is not None:
+            raise LiftError('generated_program_invalid', 'ordered index negation uses subtraction from zero',
+                            operator='-', operand_type='index', line=node.lineno, column=node.col_offset + 1)
         dim = self.dimension(node)
         if dim is not None:
             return str(dim), (dim, dim)
+        if isinstance(node, ast.IfExp):
+            unreachable = object()
+            yes = self.conditional_value(node.test, node.body, True, self.index, unreachable)
+            no = self.conditional_value(node.test, node.orelse, False, self.index, unreachable)
+            if yes is None or no is None:
+                return None
+            condition, dtype = self.expression(node.test)
+            require(dtype == 'bool', 'conditional index requires a boolean', 'generated_program_invalid')
+            if yes is unreachable:
+                return no
+            if no is unreachable:
+                return yes
+            lhs, (a, b) = yes
+            rhs, (c, d) = no
+            return f'({condition} ? {lhs} : {rhs})', (min(a, c), max(b, d))
         if not isinstance(node, ast.BinOp) or type(node.op) not in INDEX_OPS:
             return None
         left, right = self.index(node.left), self.index(node.right)
@@ -121,7 +137,11 @@ class OrderedKernel:
         offset = '0'
         for index, extent in zip(indices, view['shape']):
             checked = self.index(index)
-            require(checked is not None, 'ordered access requires a proven index', 'bench_unsupported')
+            if checked is None:
+                raise LiftError('bench_unsupported', 'ordered access requires a proven index',
+                                diagnostic_code='ordered_index_not_proven',
+                                view=name, index=ast.unparse(index)[:160], extent=extent,
+                                line=index.lineno, column=index.col_offset + 1)
             code, (lo, hi) = checked
             require(0 <= lo <= hi < extent and (not store or (lo == 0 and hi + 1 == extent)),
                     'ordered member coordinate is outside the view extent', 'generated_program_invalid')
@@ -135,6 +155,12 @@ class OrderedKernel:
         if isinstance(node, ast.Name) and node.id in self.values:
             code, dtype, _ = self.values[node.id]
             return code, dtype
+        if isinstance(node, ast.Name):
+            raise LiftError('generated_program_invalid', 'ordered expression reads an unbound local',
+                            name=node.id, line=node.lineno, column=node.col_offset + 1)
+        if isinstance(node, ast.Constant) and type(node.value) is float:
+            from .dsl import f32_literal
+            return float(f32_literal(node)).hex() + 'f', 'f32'
         if isinstance(node, ast.Subscript):
             return self.access(node)
         if self.op(node, 'inf'):
@@ -182,16 +208,23 @@ class OrderedKernel:
             no, ntype = no
             require(ctype == 'bool' and ytype == ntype, 'invalid typed conditional', 'generated_program_invalid')
             return f'({cond} ? {yes} : {no})', ytype
+        if isinstance(node, ast.BoolOp) or isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            raise LiftError('generated_program_invalid',
+                            'ordered IntentDSL predicates use comparisons and conditional expressions',
+                            node_kind=type(node).__name__, line=node.lineno, column=node.col_offset + 1)
         if not isinstance(node, ast.Call):
-            raise LiftError('bench_unsupported', 'unsupported ordered DSL expression')
+            raise LiftError('bench_unsupported', 'unsupported ordered DSL expression',
+                            node_kind=type(node).__name__, expression=ast.unparse(node)[:160],
+                            line=node.lineno, column=node.col_offset + 1)
         if isinstance(node.func, ast.Attribute) and self.op(node.func, node.func.attr):
             name = node.func.attr
             require(name not in {'f16', 'bf16'},
                     f'I.{name} is a dtype; use I.cast(value, I.{name})',
                     'generated_program_invalid')
-            if name in UNARY_MATH or name == 'fdiv':
-                return self.math_call(name, node)
-        require(not node.keywords, 'unsupported ordered DSL keywords', 'bench_unsupported')
+            if name in MATH_OPERATIONS:
+                return self.math_call(MATH_OPERATIONS[name], node)
+        if node.keywords:
+            raise LiftError('bench_unsupported', 'unsupported ordered DSL keywords', **call_location(node))
         if (self.op(node.func, 'f32') and len(node.args) == 1) or (
             self.op(node.func, 'cast') and len(node.args) == 2
             and isinstance(node.args[0], ast.Constant) and self.op(node.args[1], 'f32')
@@ -217,43 +250,36 @@ class OrderedKernel:
                 return f'static_cast<int>({code})', 'i32'
             if self.op(node.args[1], 'i32') and source == 'f32':
                 return f'__float2int_rz({code})', 'i32'
-            raise LiftError('bench_unsupported', 'unsupported ordered cast')
-        if self.op(node.func, 'maximum_num') and len(node.args) == 2:
-            left, ltype = self.expression(node.args[0])
-            right, rtype = self.expression(node.args[1])
-            require(ltype == rtype == 'f32', 'maximum_num requires f32 operands', 'generated_program_invalid')
-            return f'fmaxf({left}, {right})', 'f32'
-        raise LiftError('bench_unsupported', 'unsupported ordered DSL call')
+            raise LiftError('bench_unsupported', 'unsupported ordered cast', **call_location(node))
+        raise LiftError('bench_unsupported', 'unsupported ordered DSL call', **call_location(node))
 
-    def math_call(self, name, node):
-        arity = 2 if name == 'fdiv' else 1
-        require(len(node.args) == arity, f'{name} requires {arity} operands', 'generated_program_invalid')
-        keys = {flag.arg for flag in node.keywords}
-        allowed = set() if name == 'rsqrt' or name in POSITIONAL_UNARY_MATH else MATH_FLAGS
-        require(len(keys) == len(node.keywords) and keys <= allowed
-                and all(isinstance(flag.value, ast.Constant) and type(flag.value.value) is bool
-                        for flag in node.keywords),
-                f'{name} requires supported boolean math flags', 'generated_program_invalid')
-        require(not any(flag.value.value for flag in node.keywords),
-                f'{name} requests approximate or flush-to-zero execution', 'bench_unsupported')
+    def math_call(self, operation, node):
+        check_math_call(operation, node, LiftError)
         operands = [self.expression(arg) for arg in node.args]
-        require(all(dtype == 'f32' for _, dtype in operands),
-                f'{name} requires f32 operands', 'generated_program_invalid')
+        operand_types = [dtype for _, dtype in operands]
+        expected = operation.scalar_operand_type
+        if expected is not None and any(dtype != expected for dtype in operand_types):
+            details = call_location(node)
+            raise LiftError('generated_program_invalid', f"{details['callee']} requires {expected} scalar operands",
+                            expected_operand_type=expected, operand_types=operand_types, **details)
+        if any(dtype != 'f32' for dtype in operand_types):
+            details = call_location(node)
+            raise LiftError('bench_unsupported', f"{details['callee']} is only implemented for f32 operands",
+                            operand_types=operand_types, **details)
         args = ', '.join(code for code, _ in operands)
-        if name == 'fdiv':
-            return f'__fdiv_rn({args})', 'f32'
-        return f'{UNARY_MATH[name]}({args})', 'f32'
+        return f'{operation.native}({args})', 'f32'
 
-    def conditional_value(self, predicate, expression, taken):
+    def conditional_value(self, predicate, expression, taken, lower=None, unreachable=None):
         """Refine simple signed bounds in each executable arm of a selection."""
+        lower = lower or self.expression
         if (not isinstance(predicate, ast.Compare) or len(predicate.ops) != 1
                 or not isinstance(predicate.left, ast.Name)):
-            return self.expression(expression)
+            return lower(expression)
         name = predicate.left.id
         prior = self.values.get(name)
         rhs = self.index(predicate.comparators[0])
         if prior is None or prior[1] != 'index' or rhs is None or rhs[1][0] != rhs[1][1]:
-            return self.expression(expression)
+            return lower(expression)
         op = type(predicate.ops[0])
         limit = rhs[1][0]
         lo, hi = prior[2]
@@ -266,15 +292,70 @@ class OrderedKernel:
         elif (op is ast.Eq and taken) or (op is ast.NotEq and not taken):
             lo, hi = max(lo, limit), min(hi, limit)
         if lo > hi:
-            return None
+            return unreachable
         self.values[name] = (prior[0], prior[1], (lo, hi))
         try:
-            return self.expression(expression)
+            return lower(expression)
         finally:
             self.values[name] = prior
 
-    def statements(self, statements):
+    def parallel(self, loop):
+        return (isinstance(loop, ast.For) and isinstance(loop.iter, ast.Call)
+                and self.op(loop.iter.func, 'parallel'))
+
+    def bind_parallel(self, loop):
+        if loop.orelse or len(loop.iter.args) != 1 or loop.iter.keywords:
+            raise LiftError('generated_program_invalid',
+                            'I.parallel requires one positional extent and no keywords or for-else',
+                            positional_operands=len(loop.iter.args), has_else=bool(loop.orelse),
+                            keywords=[keyword.arg for keyword in loop.iter.keywords],
+                            **call_location(loop.iter))
+        extent = loop.iter.args[0]
+        if isinstance(loop.target, ast.Tuple):
+            require(isinstance(extent, ast.Tuple) and 1 <= len(extent.elts) == len(loop.target.elts),
+                    'parallel coordinate and extent tuples differ', 'generated_program_invalid')
+            targets, bounds = loop.target.elts, extent.elts
+        else:
+            targets, bounds = [loop.target], [extent]
+        require(len(self.coordinates) + len(targets) <= 4,
+                'unsupported ordered execution domain', 'bench_unsupported')
+        extents = []
+        for target, extent in zip(targets, bounds):
+            require(isinstance(target, ast.Name), 'parallel coordinate must be a name',
+                    'generated_program_invalid')
+            name = target.id
+            require(name not in self.values and name not in self.views and name != self.namespace,
+                    'parallel coordinate shadows a binding', 'generated_program_invalid')
+            bound = self.parallel_bound(extent)
+            require(0 < bound < (1 << 30), 'parallel extent outside supported range', 'bench_unsupported')
+            self.coordinates.append(name)
+            extents.append(bound)
+            self.values[name] = (self.fresh(), 'index', (0, bound - 1))
+        return extents
+
+    def nested_parallel(self, loop):
+        require(not self.serial_depth, 'parallel domain inside an ordered loop is unsupported', 'bench_unsupported')
+        outer_rank = len(self.coordinates)
+        outer_values = self.values.copy()
+        extents = self.bind_parallel(loop)
+        for name, extent in zip(self.coordinates[outer_rank:], extents):
+            coordinate = self.values[name][0]
+            # Each outer member owns its own nested domain. Its independent
+            # points can run serially in the verification backend.
+            self.emit(f'for (int {coordinate} = 0; {coordinate} < {extent}; ++{coordinate}) {{')
+            self.indent += 1
+        self.statements(loop.body, immutable=outer_values.keys())
+        for _ in extents:
+            self.indent -= 1
+            self.emit('}')
+        del self.coordinates[outer_rank:]
+        self.values = outer_values
+
+    def statements(self, statements, immutable=frozenset()):
         for stmt in statements:
+            if self.parallel(stmt):
+                self.nested_parallel(stmt)
+                continue
             if isinstance(stmt, ast.For):
                 static = isinstance(stmt.iter, ast.Call) and self.op(stmt.iter.func, 'static_range')
                 require(isinstance(stmt.target, ast.Name) and isinstance(stmt.iter, ast.Call)
@@ -300,7 +381,9 @@ class OrderedKernel:
                 self.values[name] = (counter, 'index', (0, maximum - 1))
                 self.emit(f'for (int {counter} = 0; {counter} < {code}; ++{counter}) {{')
                 self.serial_depth += 1
-                self.statements(stmt.body)
+                self.indent += 1
+                self.statements(stmt.body, immutable)
+                self.indent -= 1
                 self.serial_depth -= 1
                 self.emit('}')
                 self.values = saved
@@ -310,8 +393,8 @@ class OrderedKernel:
                 if isinstance(stmt, ast.If):
                     details.update(
                         diagnostic_code='ordered_if_statement',
-                        hint='Use a conditional expression for a typed value and emit each store at its '
-                             'proven parallel coordinate.',
+                        hint='Use a conditional expression for a typed value. For an output with fewer axes, '
+                             'store it in its enclosing parallel domain and nest the remaining axes.',
                     )
                 raise LiftError('bench_unsupported', 'unsupported ordered DSL statement', **details)
             target = stmt.targets[0]
@@ -332,34 +415,16 @@ class OrderedKernel:
                 self.emit(f'{TYPES[dtype]} {dest} = {source};')
             else:
                 dest, previous, bound = old
+                require(target.id not in immutable, 'parallel loop cannot update an enclosing local',
+                        'generated_program_invalid')
                 require(dtype == previous and bound is None, 'cannot retype a local or change an index', 'generated_program_invalid')
                 self.emit(f'{dest} = {source};')
 
     def lower(self, cpu=False):
         body, extents = self.function.body, []
-        while len(body) == 1 and isinstance(body[0], ast.For):
+        while len(body) == 1 and self.parallel(body[0]):
             loop = body[0]
-            if not isinstance(loop.iter, ast.Call) or not self.op(loop.iter.func, 'parallel'):
-                break
-            require(not loop.orelse and len(loop.iter.args) == 1 and not loop.iter.keywords,
-                    'invalid ordered parallel domain', 'bench_unsupported')
-            extent = loop.iter.args[0]
-            if isinstance(loop.target, ast.Tuple):
-                require(isinstance(extent, ast.Tuple) and 1 <= len(extent.elts) == len(loop.target.elts) <= 4,
-                        'parallel coordinate and extent tuples differ', 'generated_program_invalid')
-                targets, bounds = loop.target.elts, extent.elts
-            else:
-                targets, bounds = [loop.target], [extent]
-            for target, extent in zip(targets, bounds):
-                require(isinstance(target, ast.Name), 'parallel coordinate must be a name',
-                        'generated_program_invalid')
-                name = target.id
-                require(name not in self.values and name not in self.views and name != self.namespace,
-                        'parallel coordinate shadows a binding', 'generated_program_invalid')
-                bound = self.parallel_bound(extent)
-                self.coordinates.append(name)
-                extents.append(bound)
-                self.values[name] = (self.fresh(), 'index', (0, bound - 1))
+            extents.extend(self.bind_parallel(loop))
             body = loop.body
         size = math.prod(extents)
         require(0 < len(extents) <= 4 and 0 < size < (1 << 30),

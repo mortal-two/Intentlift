@@ -53,13 +53,7 @@ def emit(program, context, registry):
                    for i, p in enumerate(program["parameters"])]
     rank = len(program["shape"])
     expression = program["expression"]
-    if expression["op"] == "staged_attention":
-        require(rank == 4, "staged attention requires rank four")
-        indices = ("batch", "head", "row", "col")
-    elif expression["op"] == "staged_convolution":
-        require(rank == 4, "staged convolution requires rank four")
-        indices = ("batch", "row", "col", "feature")
-    elif expression["op"] == "segmented_scan":
+    if expression["op"] == "segmented_scan":
         require(1 <= rank <= 4, "scan emitter requires views of rank at most four")
         indices = tuple(f"i{axis}" for axis in range(rank))
     else:
@@ -94,98 +88,12 @@ def emit(program, context, registry):
 
     lines = ["import intentdsl as I", "", '@I.kernel(fast_math=False, denormal_fp_math="ieee")',
              "def lifted(" + ", ".join(annotations) + "):"]
-    if expression["op"] == "row_rms":
-        source = f"arg{expression['source']}"
-        width = expression["width"]
-        epsilon = expression["epsilon"]
-        lines.extend([
-            *parallel_headers(out, indices, grouped=True),
-            "        square_sum = I.cast(0.0, I.f32)",
-            f"        for k in I.static_range({width}):",
-            f"            value = {source}[row, k]",
-            "            square_sum = square_sum + (value * value)",
-            f"        mean_square = square_sum / I.cast({float(width)!r}, I.f32)",
-            f"        scale = I.rsqrt(mean_square + I.cast({epsilon!r}, I.f32))",
-            f"        {out}[row, col] = {source}[row, col] * scale",
-        ])
-        return "\n".join(lines) + "\n"
     lines.extend(parallel_headers(out, indices))
     indent = "    " * (rank + 1)
     if expression["op"] == "segmented_scan":
         source = f"arg{expression['source']}"
         scan = scan_statements(out, member, source, indices, expression["axis"], expression["segment"])
         lines.extend(indent + text for text in scan)
-    elif expression["op"] == "staged_convolution":
-        data, filt = (f"arg{expression[k]}" for k in ("data", "filter"))
-        pad_h, pad_w = expression["padding"]
-        load = f"I.cast({data}[batch, iy, ix, channel], I.f32)"
-        for check in (f"ix < {data}.dim(2)", "ix >= 0", f"iy < {data}.dim(1)", "iy >= 0"):
-            load = f"({load} if {check} else I.f32(0.0))"
-        lines.extend(indent + body for body in [
-            "acc = I.f32(0.0)",
-            f"for term in I.ordered({expression['terms']}):",
-            f"    filter_row = term // ({filt}.dim(1) * {data}.dim(3))",
-            f"    filter_col = (term // {data}.dim(3)) % {filt}.dim(1)",
-            f"    channel = term % {data}.dim(3)",
-            f"    iy = row + filter_row - {pad_h}",
-            f"    ix = col + filter_col - {pad_w}",
-            f"    lhs = {load}",
-            f"    rhs = I.cast({filt}[filter_row, filter_col, channel, feature], I.f32) "
-            f"if filter_row < {filt}.dim(0) else I.f32(0.0)",
-            "    acc = acc + (lhs * rhs)",
-            f"{out}[{member}] = I.cast(acc, I.f16)",
-        ])
-    elif expression["op"] == "staged_attention":
-        q, k, v = (f"arg{expression[role]}" for role in ("q", "k", "v"))
-        score = [
-            "    score = I.f32(0.0)",
-            f"    for d in I.ordered({q}.dim(3)):",
-            f"        score = score + (I.cast({q}[batch, head, row, d], I.f32)"
-            f" * I.cast({k}[batch, head, token, d], I.f32))",
-        ]
-        lines.extend(indent + body for body in [
-            f"scale = I.f32({expression['scale']!r})",
-            "previous = -I.inf",
-            "peak = -I.inf",
-            f"for token in I.ordered({k}.dim(2)):",
-            *score,
-            "    peak = I.maximum_num(peak, score)",
-            "peak = I.maximum_num(I.maximum_num(-I.inf, peak), previous)",
-            "rescale = I.exp2((previous * scale) - (peak * scale))",
-            "weighted = I.f32(0.0) * rescale",
-            "mass = I.f32(0.0)",
-            f"for token in I.ordered({k}.dim(2)):",
-            *score,
-            "    weight = I.exp2((score * scale) - (peak * scale))",
-            "    mass = mass + weight",
-            "    rounded = I.cast(I.cast(weight, I.f16), I.f32)",
-            f"    weighted = weighted + (rounded * I.cast({v}[batch, head, token, col], I.f32))",
-            "denom = (I.f32(0.0) * rescale) + mass",
-            f"{out}[{member}] = I.cast(weighted / denom, I.f16)",
-        ])
-    elif expression["op"] == "indexed_selection":
-        src = f"arg{expression['input']}"
-        idx_out = f"arg{expression['indices']}"
-        masked = f"(I.f32({expression['sentinel']!r}) if candidate >= threshold else candidate)"
-        lines.extend(indent + body for body in [
-            "threshold = I.inf",
-            "selected = -I.inf",
-            f"index = I.i32({expression['empty_index']})",
-            "for step in I.ordered(col + 1):",
-            "    selected = -I.inf",
-            f"    for j in I.ordered({src}.dim(1)):",
-            f"        candidate = {src}[row, j]",
-            f"        candidate = candidate if step == 0 else {masked}",
-            "        selected = I.maximum_num(selected, candidate)",
-            f"    index = I.i32({expression['empty_index']})",
-            f"    for j in I.ordered({src}.dim(1)):",
-            f"        candidate = {src}[row, j]",
-            f"        candidate = candidate if step == 0 else {masked}",
-            "        index = I.cast(j, I.i32) if candidate == selected else index",
-            "    threshold = selected if selected < threshold else threshold",
-            f"{out}[{member}] = selected",
-            f"{idx_out}[{member}] = index",
-        ])
     elif expression["op"] == "ordered_row":
         factors = expression["factors"]
         bound = factors[0]

@@ -15,7 +15,7 @@ class ResponsesBackend:
         from openai import OpenAI
         require(self.model, 'set --model or OPENAI_MODEL', 'configuration_failure')
         require(os.environ.get('OPENAI_API_KEY'), 'OPENAI_API_KEY required', 'configuration_failure')
-        self.client = OpenAI(max_retries=0, timeout=float(os.environ.get('LIFT_API_TIMEOUT', '600')))
+        self.client = OpenAI(timeout=float(os.environ.get('LIFT_API_TIMEOUT', '600')))
         self.instructions = instructions
         self.history = [{'role': 'user', 'content': json.dumps(context)}]
 
@@ -26,7 +26,8 @@ class ResponsesBackend:
             response = self.client.responses.create(model=self.model, instructions=self.instructions,
                     tools=TOOLS, parallel_tool_calls=False, input=self.history)
         except OpenAIError as exc:
-            raise LiftError('api_failure', 'Responses request failed: ' + type(exc).__name__, api_calls=self.calls) from None
+            raise LiftError('api_failure', 'Responses request failed: ' + type(exc).__name__,
+                            api_calls=self.calls, http_status=getattr(exc, 'status_code', None)) from None
         require(response.status == 'completed', 'Responses completion is incomplete', 'api_failure')
         self.history.extend(item.model_dump(exclude_none=True) for item in response.output)
         calls = tuple(ToolCall(item.call_id, item.name, arguments(item.arguments))

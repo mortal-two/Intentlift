@@ -3,6 +3,7 @@ import ctypes
 import hashlib
 from pathlib import Path
 import subprocess
+from ..core.cuda_input import cubin_command
 from .errors import require
 
 
@@ -24,12 +25,7 @@ class CudaProgram:
         require(hashlib.sha256(Path(contract['source']).read_bytes()).hexdigest() == contract['source_sha256'],
                 "original CUDA changed after contract creation")
         image = Path(work) / (name + '.cubin')
-        command = [nvcc, '--cubin', '-std=c++17', '-O2', '-arch=' + arch, '--fmad=false', '--ftz=false']
-        for directory in contract['include_dirs']:
-            command += ['-I', directory]
-        for header in contract.get('force_includes', []):
-            command += ['-include', header]
-        command += [contract['source'], '-o', str(image)]
+        command = cubin_command(nvcc, arch, contract, image)
         try:
             compiled = subprocess.run(command, capture_output=True, text=True)
         except OSError as exc:

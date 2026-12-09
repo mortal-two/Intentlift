@@ -2,15 +2,20 @@
 import copy
 import traceback
 from intentlift.core.errors import require
-from . import grid_stride_pointwise, staged_unroll, global_tile_copy, _warp_float_conversion
+from . import grid_stride_pointwise, staged_unroll, global_tile_copy, _warp_float_conversion, _shared_integer_adapter, _early_exit_pointwise, _vector_member_adapter, _mixed_vector_adapter, _shared_float_graph, _ordered_gather, _gather_preguard, _ordered_scatter, _vector_repeat, _tiled_shared_product, _tiled_shared_cast
 from . import _dot_reduction as helper
-from ._cuda_ast import children
+from ._cuda_ast import children,qual_type
 
 def safe_walk(node):
     if 'kind' not in node:return
     yield node
     for item in children(node):yield from safe_walk(item)
 helper.walk=safe_walk
+_tiled_shared_product.walk=safe_walk
+_original_un=_tiled_shared_product.un
+def checked_un(node):
+    return _tiled_shared_cast.unwrap_f32_initial_value(node,_original_un)
+_tiled_shared_product.un=checked_un
 
 def dot_require(condition,message,*args,**kwargs):
     if message=='dot tree offset must decrease exactly' and not condition:return
@@ -18,8 +23,34 @@ def dot_require(condition,message,*args,**kwargs):
 helper.require=dot_require
 
 def capture(parsed, context, registry):
+    tiled=_tiled_shared_product.capture(parsed,context,registry)
+    if tiled is not None:return tiled
+    abi=parsed['contract']['parameters']
+    candidate=copy.copy(parsed);candidate['contract']=copy.copy(parsed['contract'])
+    candidate['contract']['parameters']=[{**p,'kind':p.get('kind','pointer')} for p in abi]
+    vector_repeat=_vector_repeat.capture(candidate,context,registry)
+    if vector_repeat is not None:
+        vector_repeat['expression']['op']='proven_repeat_scatter'
+        return vector_repeat
+    ordered=None
+    if len(abi)==2 and [p['mode'] for p in abi]==['input','output'] and all(p['dtype']=='f32' for p in abi):
+        candidate=_gather_preguard.normalize(parsed)
+        candidate=copy.copy(candidate);candidate['contract']=copy.copy(candidate['contract'])
+        candidate['contract']['parameters']=[{**p,'kind':p.get('kind','pointer')} for p in abi]
+        scatter=_ordered_scatter.capture(candidate,context,registry)
+        if scatter is not None:return scatter
+        ordered=_ordered_gather.capture(candidate,context,registry)
+    if ordered is not None:return ordered
+    early=_early_exit_pointwise.capture(parsed,context,registry)
+    if early is not None:return early
+    vector=_vector_member_adapter.capture(parsed,context,registry)
+    if vector is not None:return vector
+    mixed=_mixed_vector_adapter.capture(parsed,context,registry)
+    if mixed is not None:return mixed
     warp=_warp_float_conversion.capture(parsed,context,registry)
     if warp is not None:return warp
+    shared_float=_shared_float_graph.capture(parsed,context,registry)
+    if shared_float is not None:return shared_float
     fn=parsed['function']; body=next(x for x in children(fn) if x['kind']=='CompoundStmt')
     statements=children(body)
     if len(statements)==9 and all(x['kind']=='DeclStmt' for x in statements[:5]):
@@ -59,6 +90,9 @@ def capture(parsed, context, registry):
     if copied is not None:return copied
     staged=staged_unroll.capture(parsed,context,registry)
     if staged is not None:return staged
+    try:shared=_shared_integer_adapter.capture(parsed,context,registry)
+    except KeyError:require(False,'shared AST diagnostic: '+traceback.format_exc()[-1400:],kind='extension_invalid')
+    if shared is not None:return shared
     return grid_stride_pointwise.capture(parsed,context,registry)
 
 def register(registry):registry.stage('cuda.dot_or_grid_stride','cuda_ast','pointwise',capture)

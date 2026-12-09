@@ -9,16 +9,28 @@ from ..core.errors import LiftError, require
 from ..core.sandbox import SOURCE_ROOT
 
 
-REPAIRABLE_OUTPUT_DIAGNOSTICS = {'parallel_literal_extent', 'f16_unary_negation', 'ordered_if_statement'}
+REPAIRABLE_OUTPUT_DIAGNOSTICS = {
+    'parallel_literal_extent', 'f16_unary_negation', 'ordered_if_statement', 'ordered_index_not_proven',
+}
+
+
+def add_input_arguments(parser):
+    parser.add_argument('--contract', help='JSON contract for a CUDA source and independent verification cases')
+    parser.add_argument('--tilelang-root')
 
 
 class RuntimeValidator:
-    def __init__(self, dataset, case, tilelang_root, nvcc, dsl_backend='cuda'):
-        from .cases import describe
+    def __init__(self, contract_path, tilelang_root, nvcc, dsl_backend='cuda'):
+        from .cases import describe_contract
 
-        self.contract = describe(dataset, case, tilelang_root)
+        require(contract_path, '--contract is required', 'configuration_failure')
+        self.contract = describe_contract(contract_path, tilelang_root)
         self.nvcc = nvcc
         self.dsl_backend = dsl_backend
+
+    @classmethod
+    def from_args(cls, args):
+        return cls(args.contract, args.tilelang_root, args.nvcc, args.dsl_backend)
 
     def invoke(self, action, **arguments):
         env = {key: value for key, value in os.environ.items()

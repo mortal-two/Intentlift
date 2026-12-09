@@ -394,143 +394,6 @@ def integral_literal(node):
     return int(node["value"])
 
 
-def negative_infinity(node):
-    node = unwrap(node)
-    require(node["kind"] == "UnaryOperator" and node.get("opcode") == "-", "expected negative infinity")
-    function, args = callee(unwrap(children(node)[0]))
-    require(function["referencedDecl"]["name"] == "__int_as_float" and len(args) == 1
-            and integral_literal(args[0]) == 0x7f800000, "expected CUDA negative-infinity initializer")
-
-
-def selection_phase(loop, peak, scores, destination, dtype, size):
-    iv, limit, body = ordered_body(loop)
-    require(limit == size and len(body) == 3 and body[1]["kind"] == "IfStmt"
-            and len(children(body[1])) == 3, "expected per-candidate selection")
-    local = declaration(body[0], {dtype})
-    require(not children(local) and not local.get("storageClass"), "unexpected selection temporary")
-    condition, yes, no = children(body[1])
-    condition = unwrap(condition)
-    require(condition["kind"] == "BinaryOperator" and condition.get("opcode") == "=="
-            and private_at(children(condition)[0], peak) and private_at(children(condition)[1], scores, iv),
-            "selection predicate must compare score against its row maximum")
-    values = []
-    for branch in (yes, no):
-        require(branch["kind"] == "CompoundStmt" and len(children(branch)) == 1,
-                "selection branch must assign one value")
-        target, value = assignment(children(branch)[0])
-        require(ref_is(unwrap(target), local["id"]), "selection must assign its local")
-        values.append(value)
-    target, value = assignment(body[2])
-    require(private_at(values[1], destination, iv) and private_at(target, destination, iv)
-            and ref_is(unwrap(value), local["id"]), "selection must preserve an unselected candidate")
-    return iv, values[0]
-
-
-def capture_indexed_selection(statements, bindings, contract):
-    params = contract["parameters"]
-    modes = sorted((p["dtype"], p["mode"]) for p in params)
-    require(modes == [("f32", "input"), ("f32", "output"), ("i32", "output")],
-            "unsupported paired selection ABI")
-    require(len(statements) == 6, "unsupported paired selection body")
-    scores_decl, indices_decl, peak_decl, index_decl, load, loop = statements
-    scores = declaration(scores_decl, {"float[4]"})
-    indices = declaration(indices_decl, {"int[4]"})
-    peak = declaration(peak_decl, {"float[1]"})
-    chosen = declaration(index_decl, {"int[1]"})
-    require(all(not children(v) and not v.get("storageClass") for v in (scores, indices, peak, chosen)),
-            "selection state must be made of automatic private cells")
-    scores, indices, peak, chosen = (v["id"] for v in (scores, indices, peak, chosen))
-
-    fragment = 4
-    dest, value = overloaded_assignment(load)
-    dst_base, dst_idx = vector_pointer(dest, "float4")
-    src_base, src_idx = vector_pointer(value, "float4")
-    require(ref_is(dst_base, scores) and integral_literal(dst_idx) == 0
-            and src_base["kind"] == "DeclRefExpr", "expected contiguous score fragments")
-    logits = bindings.get(src_base["referencedDecl"]["id"])
-    require(logits is not None and logits["dtype"] == "f32" and logits["mode"] == "input"
-            and len(logits["shape"]) == 2, "selection must load its score matrix input")
-    rows, width = logits["shape"]
-    cohort = width // fragment
-    lanes = contract["block"][0]
-    require(width == cohort * fragment and cohort in {2, 4, 8, 16, 32}
-            and lanes == rows * cohort and lanes % 32 == 0 and lanes <= 1024
-            and contract["grid"] == [1, 1, 1] and contract["block"][1:] == [1, 1]
-            and contract["shared_mem"] == 0, "selection requires contiguous full shuffle groups")
-    require(index_values(src_idx, lanes) == tuple(lane * fragment for lane in range(lanes)),
-            "score fragment mapping is not row-major")
-
-    step, picks, rounds = ordered_body(loop)
-    require(len(rounds) == 11 and picks <= width, "unsupported selection recurrence")
-    reset, fill, peak_init, peak_local, peak_warp, match, index_init, index_local, index_warp, mask, stores = rounds
-    reset = declaration(reset, {"int"})
-    require(not reset.get("storageClass") and len(children(reset)) == 1, "invalid candidate index initializer")
-    empty = integral_literal(children(reset)[0])
-    require(-(1 << 31) < empty < 0, "unmatched candidate index must be negative")
-    dest, value = overloaded_assignment(fill)
-    base, offset = vector_pointer(dest, "int4")
-    function, values = callee(unwrapped_call(value))
-    require(ref_is(base, indices) and integral_literal(offset) == 0
-            and function["referencedDecl"]["name"] == "make_int4" and len(values) == fragment
-            and all(ref_is(unwrap(arg), reset["id"]) for arg in values), "invalid candidate initialization")
-
-    target, initial = assignment(peak_init)
-    require(private_at(target, peak), "unexpected score initializer")
-    negative_infinity(initial)
-    target, initial = assignment(index_init)
-    require(private_at(target, chosen) and integral_literal(initial) == -(1 << 31),
-            "invalid integer max initializer")
-
-    def local_max(phase, accumulator, source, dtype):
-        index, count, update = ordered_loop(phase)
-        function, args = callee(row_update(update, accumulator))
-        require(count == fragment and function["referencedDecl"]["name"] == "max"
-                and len(args) == 2 and qual_type(args[0]) == dtype
-                and private_at(args[0], accumulator) and private_at(args[1], source, index),
-                "unexpected fragment maximum")
-
-    local_max(peak_local, peak, scores, "float")
-    local_max(index_local, chosen, indices, "int")
-
-    def warp_max(phase, accumulator, dtype):
-        function, args = callee(row_update(phase, accumulator))
-        expected = f"tl::AllReduce<tl::MaxOp,{cohort},1,0,tl::NamedBarrier<{lanes}>>::run"
-        require(source_spelling(function) == expected.encode()
-                and function["referencedDecl"]["kind"] == "CXXMethodDecl"
-                and len(args) == 2 and qual_type(args[0]) == dtype
-                and private_at(args[0], accumulator) and args[1]["kind"] == "CXXDefaultArgExpr",
-                "unexpected CUDA shuffle reduction declaration or group size")
-
-    warp_max(peak_warp, peak, "float")
-    warp_max(index_warp, chosen, "int")
-    candidate_iv, candidate = selection_phase(match, peak, scores, indices, "int", fragment)
-    for j in range(fragment):
-        require(index_values(candidate, lanes, (candidate_iv, j))
-                == tuple((lane % cohort) * fragment + j for lane in range(lanes)),
-                "selection candidate index does not correspond to its score")
-    _, masked = selection_phase(mask, peak, scores, scores, "float", fragment)
-    sentinel = scalar_literal(masked, "float")
-    active, stores = guard(stores, lanes)
-    require(active == tuple(range(0, lanes, cohort)) and len(stores) == 2,
-            "selection output guard must select one owner per row")
-    outputs = {}
-    for statement in stores:
-        dst, src = assignment(statement)
-        store, _ = parameter_access(dst, bindings, lanes, (step, 0))
-        dtype = store["dtype"]
-        require(store["mode"] == "output" and dtype in {"f32", "i32"} and dtype not in outputs
-                and store["shape"] == [rows, picks] and private_at(src, peak if dtype == "f32" else chosen),
-                "selection output type, shape or value mismatch")
-        outputs[dtype] = store["slot"]
-        for k in range(picks):
-            _, offsets = parameter_access(dst, bindings, lanes, (step, k))
-            require(all(offsets[lane] == row * picks + k for row, lane in enumerate(active)),
-                    "selection output coordinates do not cover the complete result")
-    return {"parameters": params, "shape": [rows, picks], "store": outputs["f32"],
-            "expression": {"op": "indexed_selection", "input": logits["slot"], "indices": outputs["i32"],
-                           "sentinel": sentinel, "empty_index": empty}}
-
-
 def split_body(statements):
     """Recognize a single store, optionally fed by a total local selection."""
     require(len(statements) in {1, 3}, "expected a total output assignment")
@@ -564,12 +427,6 @@ def split_body(statements):
 
 
 def capture(parsed, context, registry):
-    if "staged_attention" in parsed:
-        return parsed["staged_attention"]
-    if "staged_convolution" in parsed:
-        return parsed["staged_convolution"]
-    if "staged_rms" in parsed:
-        return parsed["staged_rms"]
     fn, contract = parsed["function"], parsed["contract"]
     parameters = [p for p in children(fn) if p["kind"] == "ParmVarDecl"]
     abi = contract["parameters"]
@@ -597,8 +454,6 @@ def capture(parsed, context, registry):
     outputs = [i for i, p in enumerate(abi) if p["mode"] != "input"]
     if scan:
         return capture_segmented_scan(statements, bindings, contract)
-    if len(outputs) == 2:
-        return capture_indexed_selection(statements, bindings, contract)
     require(len(outputs) == 1, "pointwise capture requires one observable view")
     shape = tuple(abi[outputs[0]]["shape"])
     if len(shape) == 1 and (

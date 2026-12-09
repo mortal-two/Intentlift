@@ -36,12 +36,15 @@ def capture(parsed, context, registry):
     bindings = {}
     for slot, (decl, info) in enumerate(zip(params, abi)):
         ty = qual_type(decl).replace('__restrict', '').strip()
-        require(ty.removeprefix('const ') in {'half_t *', 'cutlass::half_t *'}
-                and info['name'] == decl['name'] and info['mode'] in {'input', 'output'}
-                and (info['mode'] == 'input' or not ty.startswith('const '))
-                and 1 <= len(info['shape']) <= 2
+        require(info['name'] == decl['name'] and
+                (info['mode'] == 'input' or not ty.startswith('const ')),
+                'binary16 parameter binding contradicts the input contract', 'input_invalid',
+                parameter=slot, declared_type=ty)
+        require(ty.removeprefix('const ') in {'half_t *', 'cutlass::half_t *', '__half *', 'half *'}
+                and info['mode'] in {'input', 'output'} and 1 <= len(info['shape']) <= 2
                 and all(type(d) is int and d > 0 for d in info['shape']),
-                'binary16 arithmetic needs compatible parameter views', 'input_invalid')
+                'binary16 scalar capture does not support this parameter view',
+                parameter=slot, declared_type=ty, mode=info['mode'], shape=info['shape'])
         bindings[decl['id']] = {**info, 'slot': slot}
     shape = tuple(abi[outputs[0]]['shape'])
     n = math.prod(shape)

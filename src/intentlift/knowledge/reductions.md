@@ -16,8 +16,11 @@
 - 浮点无穷可能来自宏展开后的 `__int_as_float`。用 `extensions/cuda.py` 的 `integral_literal(arg)` 核对唯一直接实参的位模式。FP32 正无穷位模式为 `0x7f800000`，负号由外层运算确定。half 的 `infinity` 调用要核对 `std::numeric_limits` 的完整限定名、目标 half 类型和零实参。
 - 归约作为带操作、类型、范围和配对顺序的值参与后续计算。对 TileLang `AllReduce<Op, 32, 1, 0, NamedBarrier<N>>::run` 匹配完整限定名与模板参数，核对解析出的被调用声明和缓冲区实参。该实例按 XOR 偏移 16、8、4、2、1 配对，静态树可按原配对展开为局部赋值。FP32 `SumOp` 使用普通加法，FP16 `MaxOp` 使用 `__hmax`。逐个证明所有读取的地址，以及最终写回的覆盖和唯一性。
 - 归约输入必须按直接实参转换；仅在已证明的拷贝包装之后才可绑定原局部值。
+- CUDA 12.8 的 Cooperative Groups 对完整单 warp tile 的 FP32 `plus<float>` 走软件 shuffle，SDK 的 `coalesced_reduce` 逐级使用 `tile_size >> 1` 开始的 XOR 配对。核对 `tiled_partition` 的模板宽度、`reduce` 的实参类型和同一 tile 的声明绑定。Clang 可把 `thread_rank()`、`size()` 表示成 `CallExpr → ImplicitCastExpr(FunctionToPointerDecay) → MemberExpr`，接收对象在 `MemberExpr.inner`；也要接收有已知接收对象的 `CXXMemberCallExpr`。按工具链中已核对的签名和行为扩充，保留每个 lane 的初值和步长。
+- 对归约后写入不同维数输出的程序，先确认每个 tile 的行映射、活动范围和写回所有者，再把逐行结果写在外层并行域，把逐元素写回放进内层并行域。输入合同分配的非空缓冲区可用于证明指针 guard，仍要核对其余 guard 条件。
+- 逐条降低已绑定的局部声明、赋值、循环更新、归约和写回，由 AST 决定每步的运算、依赖、输出槽和顺序。分组与地址证明可以预先收集元数据，浮点声明及其初始化仍在原执行位置绑定。循环更新读取该位置已经建立的累加值。单次归约记录实参、初值、线程内贡献和 tile 配对，发射时使用这份表示。固定整段语句的位置或用预先写定的归一化公式发射源码，不能证明这些局部能力可以组合。
 - 按源 AST 转换数学调用和算术。`exp2f`、`log2f` 沿直接实参引用局部值，缩放字面量从 AST 读取并生成 `I.f32`。由局部定义及其使用关系组合这些计算。
-- FP16 写回可使用重载 `operator=`。沿右值定位目标为 CUTLASS `half_t` 的显式转换，核对 `CXXConstructExpr` 的目标类型、构造签名和直接 FP32 实参。只跳过已核对的括号、临时对象或不改值的隐式包装，按源码位置生成 `I.cast(value, I.f16)`。`extensions/convolution.py` 的 `half_constructor` 可帮助定位构造形态。
+- FP16 写回可使用重载 `operator=`。沿右值定位目标为 CUTLASS `half_t` 的显式转换，核对 `CXXConstructExpr` 的目标类型、构造签名和直接 FP32 实参。只跳过已核对的括号、临时对象或不改值的隐式包装，按源码位置生成 `I.cast(value, I.f16)`。
 
 Clang 对这种 CUTLASS 表达式会保留以下节点。以下是从实际输入确认的形态，可用来定位实参和转换；还需核对节点类型、声明绑定和操作数。
 

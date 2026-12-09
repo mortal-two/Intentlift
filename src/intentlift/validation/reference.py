@@ -114,6 +114,57 @@ def convolution(data, filt):
     return sum_terms(terms, axis=-2, product=True)
 
 
+def matmul(a, b):
+    return sum_terms(a[:, :, None] * b[None, :, :], axis=1, product=True)
+
+
+def row_dot(a, b):
+    return sum_terms(a * b, product=True)
+
+
+def gelu_bias_half(a, bias):
+    value = (a + bias).astype(np.float16).astype(np.float64)
+    cubic = float(np.float32(0.044715))
+    scale = float(np.float32(0.79788456))
+    return 0.5 * value * (1 + np.tanh(scale * (value + cubic * value**3)))
+
+
+def silu_gradient(dy, x):
+    sigmoid = 1.0 / (1.0 + np.exp(-x))
+    return dy * sigmoid * (1.0 + x * (1.0 - sigmoid))
+
+
+def exclusive_scan(a):
+    initial = np.zeros_like(a[:, :1])
+    return np.concatenate((initial, np.cumsum(a[:, :-1], axis=1)), axis=1)
+
+
+def upsample_gradient(a):
+    batch, channels, h, w = a.shape
+    tiles = a.reshape(batch, channels, h // 2, 2, w // 2, 2).swapaxes(3, 4)
+    return sum_terms(tiles.reshape(batch, channels, h // 2, w // 2, 4))
+
+
+def layernorm_affine(a, weight, bias):
+    mean = np.mean(a, axis=-1, keepdims=True)
+    centered = a - mean
+    rstd = 1.0 / np.sqrt(np.mean(centered**2, axis=-1, keepdims=True) + float(np.float32(1e-5)))
+    return centered * rstd * weight + bias, mean[:, 0], rstd[:, 0]
+
+
+def box_filter(a, axis):
+    # The selected upstream kernels use radius two and repeat the edge pixel.
+    pad = [(0, 0)] * a.ndim
+    pad[axis] = (2, 2)
+    terms = np.lib.stride_tricks.sliding_window_view(np.pad(a, pad, mode='edge'), 5, axis=axis)
+    value = np.mean(terms, axis=-1)
+    # A source window is updated by adding and subtracting terms as it moves.
+    values = np.moveaxis(a, axis, -1)
+    magnitude = 2 * np.sum(np.abs(values), axis=-1) + 4 * (np.abs(values[..., 0]) + np.abs(values[..., -1]))
+    budget = gamma(2 * a.shape[axis] + 6) * np.expand_dims(magnitude, axis) / 5
+    return Expected(value, np.broadcast_to(budget, value.shape))
+
+
 STREAM_SCALAR = float(np.float32(0.4))
 
 
@@ -123,6 +174,9 @@ OPERATIONS = {
     'axpy': lambda a, b: 2.0 * a + b,
     'cast_i32': lambda a: np.trunc(a).astype(np.int32),
     'clamp': lambda a: np.fmin(np.fmax(a, -1.0), 1.0),
+    'box_filter_columns': lambda a: box_filter(a, axis=0),
+    'box_filter_rows': lambda a: box_filter(a, axis=1),
+    'concat_axis1': lambda a, b: np.concatenate((a, b), axis=1),
     'copy': np.copy,
     'convolution_nhwc': convolution,
     'cos': np.cos,
@@ -131,17 +185,22 @@ OPERATIONS = {
     'dot': lambda a, b: sum_terms(a * b, axis=0, product=True),
     'exp': np.exp,
     'exp2': np.exp2,
+    'exclusive_scan_i32': exclusive_scan,
     'attention': attention,
+    'gelu_bias_half': gelu_bias_half,
     'multiply_add': lambda a, b, c: a * b + c,
-    'gemv': lambda a, b: sum_terms(a * b, product=True),
+    'gemv': row_dot,
+    'layernorm_affine': layernorm_affine,
     'log_one_plus': lambda a: np.log(a + 1.0),
-    'matmul': lambda a, b: sum_terms(a[:, :, None] * b[None, :, :], axis=1, product=True),
+    'matmul': matmul,
+    'matmul_public_tiled': matmul,
     'max': np.fmax,
     'min': np.fmin,
     'mul': np.multiply,
     'neg': np.negative,
     'prefix_sum_axis_one': prefix_sum,
     'relu': lambda a: np.fmax(a, 0),
+    'relu_gradient': lambda dy, a: np.where(a > 0, dy, 0),
     'rms_norm': lambda a: a / np.sqrt(np.mean(a * a, axis=1, keepdims=True) + float(np.float32(1e-12))),
     'row_max': lambda a: np.fmax.reduce(a, axis=1, initial=float(np.float32(-1e20))),
     'row_sum': lambda a: sum_terms(a, axis=1),
@@ -150,8 +209,12 @@ OPERATIONS = {
     'scale_two': lambda a: a * 2.0,
     'select': lambda a, b: np.where(a > 0, a, b),
     'sigmoid': lambda a: 1.0 / (1.0 + np.exp(-a)),
+    'silu_forward': lambda a: a / (1.0 + np.exp(-a)),
+    'silu_gradient': silu_gradient,
     'sin': np.sin,
     'softmax': softmax,
+    'softmax_online': softmax,
+    'segmented_dot_public': row_dot,
     'square': np.square,
     'sub': np.subtract,
     'stream_scale': lambda a: a * STREAM_SCALAR,
@@ -160,13 +223,15 @@ OPERATIONS = {
     'topk_masked': select_maxima,
     'transpose': np.transpose,
     'triad_two': lambda a, b: a + b * 2.0,
+    'upsample_gradient': upsample_gradient,
+    'upsample_nearest': lambda a: a.repeat(2, axis=-2).repeat(2, axis=-1),
     'vector_sum': sum_terms,
 }
 
 # Exact reordering, selection and index semantics. Floating arithmetic uses
 # independent error limits even for operations that often agree exactly.
-EXACT = {'abs', 'cast_i32', 'clamp', 'copy', 'max', 'min', 'neg', 'relu', 'row_max', 'select',
-         'topk_masked', 'transpose'}
+EXACT = {'abs', 'cast_i32', 'clamp', 'concat_axis1', 'copy', 'max', 'min', 'neg', 'relu',
+         'relu_gradient', 'row_max', 'select', 'topk_masked', 'transpose', 'upsample_nearest'}
 TOLERANCES = {'f16': (1e-5, 1e-3), 'bf16': (1e-5, 1.6e-2), 'f32': (1e-6, 1e-5)}
 INTEGER_DTYPES = {'i8': np.int8, 'u8': np.uint8, 'i32': np.int32, 'i64': np.int64}
 SNAPSHOTS = Path(__file__).with_name('reference_snapshots.json')

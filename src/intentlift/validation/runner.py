@@ -6,11 +6,12 @@ from pathlib import Path
 import numpy as np
 from ..core.errors import LiftError
 from ..core.sandbox import CODE_ROOTS
-from .cases import inputs, STORAGE_DTYPES
+from .cases import STORAGE_DTYPES
 from .cuda import CudaProgram
 from .dsl import DslProgram
 from .errors import require
-from .reference import evaluate
+from .reference import INTEGER_DTYPES
+from .verification import validation_cases
 
 
 UNWRITTEN = {tag: int(np.iinfo(STORAGE_DTYPES[tag]).max) for tag in ('i32', 'i64')}
@@ -67,7 +68,17 @@ def prepare(contract, values, expected, device='cuda'):
     result = []
     for i, p in enumerate(contract['parameters']):
         dtype = p['dtype']
-        if p['mode'] == 'output':
+        if p['mode'] == 'output' and 'case_files' in contract:
+            reference = expected[i].value
+            if dtype in INTEGER_DTYPES:
+                initial = np.bitwise_not(reference)
+            else:
+                initial = np.where(np.isnan(reference), 0, np.nan).astype(reference.dtype)
+            if dtype == 'bf16':
+                value = torch.from_numpy(initial.view(np.int16)).view(torch.bfloat16).to(device=device, copy=True)
+            else:
+                value = torch.tensor(initial, device=device)
+        elif p['mode'] == 'output':
             if dtype in UNWRITTEN:
                 # Registered contracts exclude the signed maximum from valid outputs.
                 value = torch.full(p['shape'], UNWRITTEN[dtype], dtype=signed[dtype], device=device)
@@ -117,8 +128,7 @@ def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
     records = []
     try:
         cuda = CudaProgram(contract, nvcc, work)
-        for condition, values in inputs(contract):
-            expected = evaluate(contract, values, STORAGE_DTYPES)
+        for condition, values, expected in validation_cases(contract):
             digest = hashlib.sha256()
             for slot, value in sorted(values.items()):
                 digest.update(str(slot).encode())
@@ -132,7 +142,7 @@ def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
                 left = read_buffer(original[i], p['dtype'])
                 right = read_buffer(converted[i], p['dtype'])
                 if p['mode'] != 'input':
-                    if p['dtype'] in UNWRITTEN:
+                    if p['mode'] == 'output' and p['dtype'] in UNWRITTEN and 'case_files' not in contract:
                         sentinel = UNWRITTEN[p['dtype']]
                         require(not (left == sentinel).any(),
                                 'CUDA did not write all signed integer outputs', 'source_contract_invalid')

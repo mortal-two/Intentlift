@@ -8,7 +8,7 @@ import tempfile
 from .host import AgentHost, TOOLS, REPAIR_KINDS
 from .context import prepare_request
 from ..core.errors import LiftError, failure_diagnostic
-from ..validation.runtime import RuntimeValidator
+from ..validation.runtime import RuntimeValidator, add_input_arguments
 
 
 def dispatch_for(host):
@@ -33,11 +33,7 @@ class McpBackend:
 
 def standalone():
     parser = argparse.ArgumentParser(description='Intentlift controlled compiler tools over MCP stdio')
-    parser.add_argument('--dataset', required=True)
-    parser.add_argument('--case', required=True)
-    parser.add_argument('--tilelang-root', required=True)
-    parser.add_argument('--bench', help=argparse.SUPPRESS)
-    parser.add_argument('--bench-python', help=argparse.SUPPRESS)
+    add_input_arguments(parser)
     parser.add_argument('--clang', default=shutil.which('clang++'))
     parser.add_argument('--cuda-path', default='/usr/local/cuda-12.8')
     parser.add_argument('--nvcc', default='/usr/local/cuda/bin/nvcc')
@@ -45,7 +41,7 @@ def standalone():
     args = parser.parse_args()
     try:
         with tempfile.TemporaryDirectory(prefix='intentlift-mcp-') as temporary:
-            validator = RuntimeValidator(args.dataset, args.case, args.tilelang_root, args.nvcc, args.dsl_backend)
+            validator = RuntimeValidator.from_args(args)
             host = AgentHost(prepare_request(validator, args.clang, args.cuda_path), validator,
                              Path(temporary), backend='mcp')
             host.needs_repair = False

@@ -13,6 +13,7 @@ import struct
 from ..core.dsl_output import view_dimension
 from ..core.errors import LiftError
 from .errors import require
+from .math_ops import MATH_OPERATIONS, check_math_call
 
 
 def attr(node, owner, name=None):
@@ -147,7 +148,7 @@ def ordered_accumulator(body, namespace, views, coordinates, widths, output_shap
 
 
 def lower(source, contract, scalar=False, cpu=False):
-    from .ordered import OrderedKernel, POSITIONAL_UNARY_MATH
+    from .ordered import OrderedKernel
 
     try:
         module = ast.parse(source)
@@ -256,11 +257,12 @@ def lower(source, contract, scalar=False, cpu=False):
             require(len(node.args) == 1 and not node.keywords,
                     'expected one f32 literal argument', 'generated_program_invalid')
             return f'ct.full({widths}, {f32_literal(node.args[0])}, ct.float32)'
-        if isinstance(node, ast.Call) and attr(node.func, namespace) and node.func.attr in POSITIONAL_UNARY_MATH:
-            name = node.func.attr
-            require(len(node.args) == 1 and not node.keywords,
-                    f'{name} requires one positional f32 operand', 'generated_program_invalid')
-            return f'ct.{name}({expression(node.args[0])})'
+        if isinstance(node, ast.Call) and attr(node.func, namespace):
+            operation = MATH_OPERATIONS.get(node.func.attr)
+            if operation is not None and operation.cutile is not None:
+                check_math_call(operation, node, LiftError)
+                args = ', '.join(expression(arg) for arg in node.args)
+                return f'ct.{operation.cutile}({args})'
         if isinstance(node, ast.IfExp):
             return f'ct.where({predicate(node.test)}, {expression(node.body)}, {expression(node.orelse)})'
         if isinstance(node, ast.BinOp) and type(node.op) in operators:

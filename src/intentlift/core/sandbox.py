@@ -58,13 +58,20 @@ def compiler_worker(request, *, diagnose_source=False):
             frontend = {key: request[key] for key in ('source', 'source_sha256', 'entry', 'clang',
                         'cuda_path', 'arch', 'include_dirs', 'grid', 'block', 'shared_mem', 'parameters')}
             frontend['force_includes'] = request.get('force_includes', [])
-            parsed = run_worker({'action': 'parse', 'input': frontend},
-                                [frontend['source'], frontend['clang'], *frontend['include_dirs'],
-                                 *frontend['force_includes']])
+            inputs = [extension_root, frontend['source'], frontend['clang'],
+                      *frontend['include_dirs'], *frontend['force_includes']]
+            if 'nvcc' in request:
+                nvcc = shutil.which(request['nvcc'])
+                frontend['nvcc'] = str(Path(nvcc).resolve()) if nvcc else request['nvcc']
+                if nvcc:
+                    inputs.append(nvcc)
+            parsed = run_worker({'action': 'parse', 'input': frontend, **destination}, inputs)
+            if request.get('action') == 'source_ast':
+                return parsed
             result = (run_worker({'parsed': parsed['parsed'], **destination}, [extension_root])
                       if parsed.get('ok') else parsed)
-            if diagnose_source and parsed.get('ok') and result.get('kind') == 'capability_missing':
+            if diagnose_source and parsed.get('ok') and result.get('kind') in {'capability_missing', 'extension_invalid'}:
                 from .cuda_input import describe_structure
 
-                result.setdefault('details', {})['input_structure'] = describe_structure(parsed['parsed']['function'])
+                result.setdefault('details', {})['input_structure'] = describe_structure(parsed['parsed'])
     return {**result, 'compiler_sha256': compiled_from}

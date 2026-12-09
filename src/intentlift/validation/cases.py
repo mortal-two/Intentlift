@@ -41,28 +41,100 @@ def interface_types(parameters):
 CAST_ABI = [("f32", "input"), ("i32", "output")]
 INDEXED_ABI = [("f32", "input"), ("f32", "output"), ("i32", "output")]
 INTEGER_ADD_ABI = {((tag, 'input'), (tag, 'input'), (tag, 'output')): tag for tag in ('i32', 'i64')}
+SCAN_I32_ABI = [('i32', 'input'), ('i32', 'output')]
 BYTE_MOVE_ABI = {((tag, 'input'), (tag, 'output')): tag for tag in ('i8', 'u8')}
 BYTE_PRODUCT_ABI = {tuple(sorted(((tag, 'input'), (tag, 'input'), ('i32', 'output')))): tag
                     for tag in ('i8', 'u8')}
+BOUNDED_FLOAT_OPERATIONS = {
+    'box_filter_columns', 'box_filter_rows', 'gelu_bias_half', 'layernorm_affine',
+    'matmul_public_tiled', 'relu_gradient', 'segmented_dot_public', 'silu_forward',
+    'silu_gradient', 'softmax_online', 'upsample_gradient',
+}
+FLOAT_BOUND = 16.0
 
 
-def describe(dataset, case, tilelang_root):
-    root = Path(dataset).resolve()
-    source = (root / "cuda/generated" / (case + ".cu")).resolve()
-    require(source.parent == root / "cuda/generated", "case must be a direct Dataset entry")
-    require(source.is_file() and source.with_suffix('.json').is_file(), "Bundled CUDA source/metadata missing", "environment_failure")
-    metadata = json.loads(source.with_suffix('.json').read_text())
+def read_metadata(path):
+    try:
+        metadata = json.loads(path.read_text())
+    except (OSError, UnicodeError, ValueError) as exc:
+        require(False, f'cannot read CUDA input contract ({type(exc).__name__})', 'source_contract_invalid')
+    require(isinstance(metadata, dict), 'CUDA input contract must be an object', 'source_contract_invalid')
+    return metadata
+
+
+def describe_contract(path, tilelang_root=None):
+    path = Path(path).resolve()
+    metadata = read_metadata(path)
+    raw_source = metadata.get('source', path.with_suffix('.cu').name)
+    require(isinstance(raw_source, str) and raw_source,
+            'contract must identify its CUDA source file', 'source_contract_invalid')
+    return describe_source((path.parent / raw_source).resolve(), metadata, path.parent, tilelang_root)
+
+
+def describe_source(source, metadata, base, tilelang_root):
+    explicit = 'verification' in metadata
+    require(source.is_file(), 'CUDA source file is missing', 'environment_failure')
+    entry = metadata.get('entry_name')
+    require(isinstance(entry, str) and re.fullmatch(r'[A-Za-z_]\w*', entry),
+            'contract requires a CUDA entry name', 'source_contract_invalid')
+    parameter_list = metadata.get('cuda_abi')
+    require(isinstance(parameter_list, dict) and isinstance(parameter_list.get('parameters'), list),
+            'contract requires a CUDA parameter list', 'source_contract_invalid')
+    abi = parameter_list['parameters']
+    require(all(isinstance(p, dict) and isinstance(p.get('dtype'), str) and p['dtype'] in STORAGE_DTYPES
+                and p.get('kind') == 'pointer' and isinstance(p.get('shape'), list) and 1 <= len(p['shape']) <= 4
+                and all(type(dim) is int and dim > 0 for dim in p['shape'])
+                and p.get('mode') in ('input', 'output', 'inout') for p in abi),
+            'CUDA validation requires static pointer views of rank at most four and a supported dtype',
+            'bench_unsupported')
+    require(all(type(p.get('position')) is int and p['position'] == i for i, p in enumerate(abi)),
+            'parameter positions must be contiguous', 'source_contract_invalid')
+    require(any(p['mode'] != 'input' for p in abi), 'no observable outputs', 'source_contract_invalid')
+    if explicit:
+        require(all(isinstance(p.get('name'), str) and re.fullmatch(r'[A-Za-z_]\w*', p['name']) for p in abi)
+                and len({p['name'] for p in abi}) == len(abi),
+                'parameter names must be distinct CUDA identifiers', 'source_contract_invalid')
     cuda_bytes = source.read_bytes()
     digest = hashlib.sha256(cuda_bytes).hexdigest()
-    require(digest == metadata["cuda_sha256"], "Bundled source digest differs from its fixed metadata")
-    abi = metadata["cuda_abi"]["parameters"]
-    require(all(p["dtype"] in STORAGE_DTYPES
-                and p["kind"] == "pointer" and 1 <= len(p["shape"]) <= 4
-                and all(type(dim) is int and dim > 0 for dim in p["shape"])
-                and p["mode"] in {"input", "output", "inout"} for p in abi),
-            "Bench requires static views of rank at most four and a supported dtype", "bench_unsupported")
-    require([p["position"] for p in abi] == list(range(len(abi))), "parameter positions must be contiguous")
-    require(any(p["mode"] != "input" for p in abi), "no observable outputs")
+    require(digest == metadata.get('cuda_sha256', digest),
+            'CUDA source digest differs from its metadata', 'source_contract_invalid')
+    launch = metadata.get('launch')
+    axes = {f'{prefix}.{axis}' for prefix in ('blockIdx', 'threadIdx') for axis in 'xyz'}
+    require(isinstance(launch, dict) and launch.keys() <= axes and
+            all(type(v) is int and v > 0 or isinstance(v, str) and re.fullmatch('[0-9]+', v) and int(v) > 0
+                for v in launch.values()),
+            'CUDA launch dimensions must be positive integers on known axes', 'source_contract_invalid')
+    grid = [int(launch.get('blockIdx.' + axis, 1)) for axis in 'xyz']
+    block = [int(launch.get('threadIdx.' + axis, 1)) for axis in 'xyz']
+    shared, shared_basis = shared_memory(metadata, digest, cuda_bytes)
+    paths = metadata.get('include_dirs', []) if explicit else []
+    require(isinstance(paths, list) and all(isinstance(p, str) and p for p in paths),
+            'include_dirs must list CUDA header directories', 'source_contract_invalid')
+    includes = [(base / name).resolve() for name in paths]
+    if tilelang_root:
+        tl = Path(tilelang_root).resolve()
+        includes.extend([tl / 'src', tl / '3rdparty/cutlass/include'])
+    require(all(p.is_dir() for p in includes), 'CUDA include directory does not exist', 'environment_failure')
+    force_includes = []
+    if b'tl::store_global_256' in cuda_bytes or b'tl::store_global_256_conditional' in cuda_bytes:
+        header = next((p / 'tl_templates/cuda/copy_sm100.h' for p in includes
+                       if (p / 'tl_templates/cuda/copy_sm100.h').is_file()), None)
+        require(header is not None, 'TileLang 256-bit store helper is missing', 'environment_failure')
+        force_includes.append(str(header))
+    contract = {'source': str(source), 'source_sha256': digest, 'entry': entry,
+                'parameters': abi, 'grid': grid, 'block': block, 'shared_mem': shared,
+                'shared_mem_basis': shared_basis, 'include_dirs': [str(p) for p in includes],
+                'force_includes': force_includes}
+    if explicit:
+        from .verification import configure
+
+        configure(contract, metadata['verification'], base)
+    else:
+        contract['validation'] = snapshot_validation(abi, digest, cuda_bytes)
+    return contract
+
+
+def snapshot_validation(abi, digest, cuda_bytes):
     dtypes = [p["dtype"] for p in abi]
     types = interface_types(abi)
     integer_conversion = types == CAST_ABI
@@ -70,9 +142,13 @@ def describe(dataset, case, tilelang_root):
     integer_arithmetic = INTEGER_ADD_ABI.get(tuple(types))
     byte_move = BYTE_MOVE_ABI.get(tuple(types))
     byte_product = BYTE_PRODUCT_ABI.get(tuple(types))
+    integer_scan = types == SCAN_I32_ABI
     if any(dtype in INTEGER_DTYPES for dtype in dtypes):
-        require(integer_conversion or indexed_selection or integer_arithmetic or byte_move or byte_product,
+        require(integer_conversion or indexed_selection or integer_arithmetic or byte_move or byte_product or integer_scan,
                 'unsupported integer ABI', 'bench_unsupported')
+    if integer_scan:
+        require(len(abi[0]['shape']) == 2 and abi[0]['shape'] == abi[1]['shape'],
+                'exclusive scan requires matching rank-two views', 'bench_unsupported')
     if integer_conversion:
         require(math.prod(abi[0]["shape"]) == math.prod(abi[1]["shape"]),
                 "integer conversion input and output must have the same extent", "bench_unsupported")
@@ -81,20 +157,6 @@ def describe(dataset, case, tilelang_root):
                 and len({p['shape'][0] for p in abi}) == 1
                 and len({p['shape'][1] for p in abi if p['mode'] == 'output'}) == 1,
                 "indexed selection requires equal row counts and matching value/index outputs", "bench_unsupported")
-    launch = metadata["launch"]
-    require(all(str(v).isdigit() and int(v) > 0 for v in launch.values()),
-            "Bench requires concrete positive launch dimensions", "bench_unsupported")
-    grid = [int(launch.get('blockIdx.' + axis, 1)) for axis in 'xyz']
-    block = [int(launch.get('threadIdx.' + axis, 1)) for axis in 'xyz']
-    shared, shared_basis = shared_memory(metadata, digest, cuda_bytes)
-    tl = Path(tilelang_root).resolve()
-    includes = [tl / 'src', tl / '3rdparty/cutlass/include']
-    require(all(p.is_dir() for p in includes), "TileLang snapshot header roots missing", "environment_failure")
-    force_includes = []
-    if b'tl::store_global_256' in cuda_bytes or b'tl::store_global_256_conditional' in cuda_bytes:
-        header = includes[0] / 'tl_templates/cuda/copy_sm100.h'
-        require(header.is_file(), "TileLang 256-bit store helper is missing", "environment_failure")
-        force_includes.append(str(header))
     dtype = dtypes[0] if len(set(dtypes)) == 1 else "mixed"
     basis = "fixed ABI extents; finite normal/uniform values, zeros/signs, IEEE boundaries; reproducible seeds"
     for tag in ("f16", "bf16"):
@@ -102,10 +164,23 @@ def describe(dataset, case, tilelang_root):
             basis += f"; finite {tag} subnormals and adjacent normals"
     if indexed_selection:
         basis += "; repeated values and selection threshold ties"
+    reference = validation_reference(digest, abi)
+    operation = reference['operation']
     validation = {"dtype": dtype, "parameter_dtypes": dtypes, "comparison": "independent_reference",
-                  "reference": validation_reference(digest, abi),
+                  "reference": reference,
                   "equal_nan": True, "signed_zero": "numeric_equal",
                   "conditions": list(condition_names(abi)), "basis": basis}
+    if operation in BOUNDED_FLOAT_OPERATIONS:
+        validation['conditions'] = ['finite_boundaries' if name == 'ieee_boundaries' else name
+                                    for name in validation['conditions']]
+        validation['basis'] = basis.replace('IEEE boundaries', f'finite boundaries bounded by ±{FLOAT_BOUND:g}')
+    if integer_scan:
+        require(operation == 'exclusive_scan_i32',
+                'i32 scan ABI requires an exclusive scan reference', 'bench_unsupported')
+        validation['conditions'] = ['integer_seed_17', 'integer_seed_83', 'zeros_and_signs', 'scan_i32_boundaries']
+        validation['basis'] = 'i32 operands bounded by floor(INT32_MAX / segment width) to exclude overflow'
+        validation['equal_nan'] = False
+        validation.pop('signed_zero')
     if validation['reference']['operation'] == 'rms_norm':
         validation["basis"] += "; finite RMS extremes within the FP32 square-sum range"
     if integer_arithmetic:
@@ -148,11 +223,7 @@ def describe(dataset, case, tilelang_root):
             "equal_nan": False,
         })
         validation.pop("signed_zero")
-    return {"source": str(source), "source_sha256": digest, "entry": metadata['entry_name'],
-            "parameters": abi, "grid": grid, "block": block, "shared_mem": shared,
-            "shared_mem_basis": shared_basis,
-            "include_dirs": [str(p) for p in includes], "force_includes": force_includes,
-            "validation": validation}
+    return validation
 
 
 def condition_names(parameters):
@@ -237,6 +308,15 @@ def integer_values(condition, size, slot, rng, dtype):
     return rng.integers(-limit, limit, size=size, dtype=dtype)
 
 
+def scan_i32_values(condition, size, width, rng):
+    limit = (I32_END - 1) // width
+    if condition == 'scan_i32_boundaries':
+        return np.resize(np.asarray([limit, limit, -limit, -limit, 0, 1, -1], dtype=np.int32), size)
+    if condition == 'zeros_and_signs':
+        return np.resize(np.asarray([0, 1, -1, 2, -2], dtype=np.int32), size)
+    return rng.integers(-limit, limit + 1, size=size, dtype=np.int32)
+
+
 def inputs(contract):
     ieee = {}
     for tag, dtype in FLOAT_DTYPES.items():
@@ -245,6 +325,7 @@ def inputs(contract):
                                 limits.tiny, np.nextafter(dtype(0), dtype(1)), limits.max], dtype=dtype)
     domain = contract['validation'].get('input_domain')
     int_edges = int_conversion_edges() if domain is not None else {}
+    operation = contract['validation']['reference']['operation']
     for condition in contract['validation']['conditions']:
         seed = int(condition.rsplit('_', 1)[-1]) if '_seed_' in condition else 0
         rng = np.random.default_rng(seed)
@@ -255,7 +336,9 @@ def inputs(contract):
             n = math.prod(p['shape'])
             tag = p['dtype']
             dtype = STORAGE_DTYPES[tag]
-            if tag in INTEGER_DTYPES:
+            if operation == 'exclusive_scan_i32':
+                value = scan_i32_values(condition, n, p['shape'][-1], rng)
+            elif tag in INTEGER_DTYPES:
                 value = integer_values(condition, n, i, rng, dtype)
             elif condition.startswith('normalization_'):
                 value = normalization_values(condition, p['shape'], rng)
@@ -278,6 +361,11 @@ def inputs(contract):
                 value = np.roll(np.resize(cancellation, n), i)
             elif condition == 'trig_range_reduction':
                 value = np.resize(trig_angles(), n)
+            elif condition == 'finite_boundaries':
+                limits = finfo(dtype)
+                edges = np.asarray([0, -0.0, 1, -1, limits.tiny, -limits.tiny, FLOAT_BOUND, -FLOAT_BOUND],
+                                   dtype=dtype)
+                value = np.roll(np.resize(edges, n), i)
             elif condition in {'f16_subnormals', 'bf16_subnormals'}:
                 if condition == f'{tag}_subnormals':
                     limits = finfo(dtype)
@@ -289,11 +377,13 @@ def inputs(contract):
                     value = np.ones(n, dtype=dtype)
             else:
                 edges = ieee[p['dtype']]
-                if contract['validation']['reference']['operation'] == 'rms_norm':
+                if operation == 'rms_norm':
                     # Stay within the source's FP32 sum-of-squares range.
                     edges = edges.copy()
                     edges[-1] = math.sqrt(float(np.finfo(dtype).max) / (2 * p['shape'][-1]))
                 value = np.roll(np.resize(edges, n), i)
+            if operation in BOUNDED_FLOAT_OPERATIONS:
+                value = np.clip(value, -FLOAT_BOUND, FLOAT_BOUND)
             if domain is not None:
                 require(np.isfinite(value).all() and (value >= I32_MIN).all() and (value < I32_END).all(),
                         'Bench generated values outside the defined f32-to-i32 domain')

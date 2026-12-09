@@ -9,23 +9,18 @@ from .agents.config import BACKENDS, catalog
 from .agents.context import prepare_request
 from .core.errors import LiftError
 from .core.sandbox import CODE_ROOTS, EXTENSIONS, compiler_worker
-from .validation.runtime import RuntimeValidator
+from .validation.runtime import RuntimeValidator, add_input_arguments
 
 
 def main():
     parser = argparse.ArgumentParser(description='Compile CUDA to IntentDSL; validate every completed run independently')
     parser.add_argument('action', choices=['run', 'describe', 'validate', 'inspect', 'agents'])
-    parser.add_argument('--dataset')
-    parser.add_argument('--case')
-    parser.add_argument('--tilelang-root')
-    # Legacy invocation flags do not select or load an external validator.
-    parser.add_argument('--bench', help=argparse.SUPPRESS)
-    parser.add_argument('--bench-python', help=argparse.SUPPRESS)
+    add_input_arguments(parser)
     parser.add_argument('--clang', default=shutil.which('clang++'))
     parser.add_argument('--cuda-path', default='/usr/local/cuda-12.8')
     parser.add_argument('--nvcc', default='/usr/local/cuda/bin/nvcc')
     parser.add_argument('--dsl-backend', choices=('cuda', 'cpu'), default='cuda')
-    parser.add_argument('--model', help='Model override; defaults to the selected backend provider variable')
+    parser.add_argument('--model', help='Override the selected backend model configuration')
     parser.add_argument('--agent-backend', choices=tuple(BACKENDS), default='api')
     parser.add_argument('--run-root', help='Optional parent for temporary work; each run is removed on completion')
     parser.add_argument('--output', help='Explicit destination for the validated IntentDSL deliverable')
@@ -41,9 +36,7 @@ def main():
         elif args.action == 'agents':
             result = catalog()
         else:
-            if not all((args.dataset, args.case, args.tilelang_root)):
-                raise LiftError('configuration_failure', '--dataset, --case and --tilelang-root required')
-            validator = RuntimeValidator(args.dataset, args.case, args.tilelang_root, args.nvcc, args.dsl_backend)
+            validator = RuntimeValidator.from_args(args)
             if args.action == 'describe':
                 print(json.dumps({'ok': True, 'contract': validator.contract}, allow_nan=False))
                 return 0

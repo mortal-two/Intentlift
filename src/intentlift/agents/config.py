@@ -7,6 +7,9 @@ import shutil
 from ..core.errors import LiftError
 
 
+DEFAULT_RESPONSES_MODEL = 'gpt-6.1-sol'
+
+
 BACKENDS = {
     'api': ('responses', 'ResponsesBackend', 'OPENAI_MODEL'),
     'responses': ('responses', 'ResponsesBackend', 'OPENAI_MODEL'),
@@ -44,11 +47,17 @@ def authenticated(name):
     return True
 
 
+def resolve_model(name, variable, override=None):
+    configured = os.environ.get(variable) if variable else None
+    default = DEFAULT_RESPONSES_MODEL if name in {'api', 'responses'} else None
+    return override or configured or default
+
+
 def create_backend(name, model=None):
     if name not in BACKENDS:
         raise LiftError('configuration_failure', 'unknown Agent backend: ' + name)
     module, cls, variable = BACKENDS[name]
-    selected = model or (os.environ.get(variable) if variable else None)
+    selected = resolve_model(name, variable, model)
     return getattr(importlib.import_module('.' + module, __package__), cls)(selected)
 
 
@@ -64,7 +73,7 @@ def catalog():
             missing.append(name + ' executable')
         entries.append({'backend': name, 'module': 'intentlift.agents.' + module,
                         'default': name == 'api', 'model_variable': variable,
-                        'model': os.environ.get(variable) if variable else None,
+                        'model': resolve_model(name, variable),
                         'executable': executable, 'dependencies_ready': not missing,
                         'missing': missing, 'authentication_configured': authenticated(name)})
     return {'ok': True, 'backends': entries}

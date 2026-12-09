@@ -15,7 +15,6 @@ def walk(node):
     for ch in children(node):yield from walk(ch)
 
 def capture(parsed,context,registry):
-    if 'staged_attention' in parsed:return parsed['staged_attention']
     fn,c=parsed['function'],parsed['contract']
     body=next(x for x in children(fn) if x['kind']=='CompoundStmt')
     statements=children(body)

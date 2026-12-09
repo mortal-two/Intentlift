@@ -11,7 +11,9 @@
 
 ## 环境与运行
 
-Intentlift 使用 cuTile 1.6、PyTorch CUDA、CUDA Driver bindings、OpenAI SDK 和 Clang，原始 CUDA 源码使用系统 nvcc 编译。内置检验器独立解析 IntentDSL，支持 cuTile 和有序标量 CUDA 两种 GPU 执行路径。
+Intentlift 使用 cuTile 1.6、PyTorch CUDA、CUDA Driver bindings、OpenAI SDK 和 Clang，原始 CUDA 源码使用系统 nvcc 编译。内置检验器独立解析 IntentDSL，支持 cuTile 和有序标量 CUDA 两种 GPU 执行路径。逐元素数学调用的签名和目标绑定集中在 `src/intentlift/validation/math_ops.py`，按正式 IntentDSL 定义与 lift-bench 的独立实现同步维护。标量 CUDA 和原生 CPU 共用这份声明。
+
+固定 CUDA 前端遇到可定位的 SDK 内建重载缺口时，先用 nvcc 编译原始 Kernel。确认属于 Clang 兼容缺口后，Agent 可以在 `extensions/frontend_compat.json` 增减带类型的内建声明，并补对应的转换能力。固定前端只为匹配的诊断生成临时声明并重新解析。扩展的保留仍由原始 CUDA 与生成 DSL 的内置数值检验决定。
 
 在自己的环境安装 `python -m pip install .` 后可直接调用 `intentlift`。从本仓库根目录运行的示例如下。
 
@@ -22,22 +24,53 @@ export LIFT_PYTHON=/path/to/intentlift-env/bin/python
 "$LIFT_PYTHON" -m intentlift.cli inspect
 
 "$LIFT_PYTHON" -m intentlift.cli run \
-  --dataset /path/to/bench-data/TianchenIR-MultiFrontend \
-  --case vector_add \
+  --contract /path/to/vector_add.json \
   --tilelang-root /path/to/site-packages/tilelang
 ```
 
-默认 API Agent 从 OPENAI_API_KEY、OPENAI_BASE_URL 读取连接配置；用 --model 或 OPENAI_MODEL 选择模型。通过 --agent-backend 显式选择其他入口，不因失败自动切换接口、模型或调用方式。凭据不进入编译或检验 worker。
+默认 API Agent 从 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 读取连接配置。模型优先使用 `--model`，其次使用 `OPENAI_MODEL`，两者均未设置时使用 `gpt-6.1-sol`。通过 --agent-backend 显式选择其他入口，不因失败自动切换接口、模型或调用方式。凭据不进入编译或检验 worker。
 
 ```bash
 "$LIFT_PYTHON" -m intentlift.cli run \
-  --dataset /path/to/bench-data/TianchenIR-MultiFrontend \
-  --case vector_mul \
+  --contract /path/to/vector_mul.json \
   --tilelang-root /path/to/site-packages/tilelang \
   --model "$OPENAI_MODEL"
 ```
 
-真实 Kernel 测试使用 `intentlift run`。`intentlift describe` 读取输入合同。`intentlift validate --dsl /path/to/output.intent.py` 独立复验已有产物。三个命令使用同一组 `--dataset`、`--case` 与 `--tilelang-root` 参数。`--clang`、`--cuda-path`、`--nvcc` 可显式指定。`--run-root` 选择临时工作目录的父目录，运行结束自动清理。
+CUDA 输入统一通过 `--contract` 运行。Intentlift 和 lift-bench 读取同一份合同。Bench 的 `run` 把合同交给 Intentlift 完成编译和内置检验，再独立执行 CUDA 与生成的 DSL。
+
+```bash
+intentlift describe --contract kernel.json
+intentlift run --contract kernel.json --output /tmp/output.intent.py
+intentlift validate --contract kernel.json --dsl /tmp/output.intent.py
+lift-bench run --contract kernel.json
+lift-bench validate --contract kernel.json --dsl /tmp/output.intent.py
+```
+
+`kernel.json` 可以使用以下结构。形状和启动配置应与实际 CUDA 入口一致，参数按声明顺序排列。
+
+```json
+{
+  "source": "kernel.cu",
+  "entry_name": "vectorAdd",
+  "cuda_abi": {
+    "parameters": [
+      {"position": 0, "name": "A", "kind": "pointer", "dtype": "f32", "mode": "input", "shape": [321]},
+      {"position": 1, "name": "B", "kind": "pointer", "dtype": "f32", "mode": "input", "shape": [321]},
+      {"position": 2, "name": "C", "kind": "pointer", "dtype": "f32", "mode": "output", "shape": [321]}
+    ]
+  },
+  "launch": {"blockIdx.x": 3, "threadIdx.x": 128},
+  "verification": {
+    "cases": {"normal": "normal.npz", "boundaries": "boundaries.npz"},
+    "outputs": {"2": {"mode": "tolerance", "atol": 0.000001, "rtol": 0.00001}}
+  }
+}
+```
+
+每个 `.npz` 通过 `input_<position>` 提供输入初态，通过 `expected_<position>` 提供独立参考输出。`inout` 同时提供初态和期望终态。数组的形状和存储类型应与 ABI 一致，BF16 使用 `uint16` 位模式。路径相对于合同文件。整数默认精确比较，浮点默认使用对应类型的容差。可用 `exact_numeric` 指定精确比较，或用 `tolerance` 明确浮点 `atol` 和 `rtol`。合同还可提供 `include_dirs`、`dynamic_shared_bytes` 和 `cuda_sha256`。使用 TileLang 头文件时可传入 `--tilelang-root`。CUDA 入口使用可由 Driver 按名加载的 `extern "C"` 内核，当前验证支持受支持类型的静态指针视图。
+
+`lift-bench list` 返回目录用例的合同路径。随包快照使用同名 `.cu` 文件和已登记的独立参考，可直接把随包 JSON 传给 `--contract`。`--clang`、`--cuda-path`、`--nvcc` 可显式指定。`--run-root` 选择临时工作目录的父目录，运行结束自动清理。
 
 默认在 CUDA 上执行生成的 DSL。使用 `--dsl-backend cpu` 可选择内置检验器的原生 CPU 执行路径。原始 CUDA 仍在 GPU 执行，两侧使用同一份独立高精度参考。
 
@@ -64,8 +97,8 @@ Claude Code 可使用 ANTHROPIC_BASE_URL 配置其兼容网关；Gemini 支持 G
 ```bash
 python -m pip install -e '.[all-agents]'
 intentlift agents
-intentlift run --dataset /path/to/bench-data/TianchenIR-MultiFrontend \
-  --case vector_sub --tilelang-root /path/to/site-packages/tilelang \
+intentlift run --contract /path/to/vector_sub.json \
+  --tilelang-root /path/to/site-packages/tilelang \
   --agent-backend codex
 ```
 
@@ -91,14 +124,14 @@ CLI 使用独立临时 HOME 和只读文件系统，原项目、Bench 和参考�
   "mcpServers": {
     "intentlift": {
       "command": "/path/to/venv/bin/intentlift-agent-mcp",
-      "args": ["--dataset", "/path/to/bench-data/TianchenIR-MultiFrontend",
-               "--case", "vector_sub", "--tilelang-root", "/path/to/site-packages/tilelang"]
+      "args": ["--contract", "/path/to/vector_sub.json",
+               "--tilelang-root", "/path/to/site-packages/tilelang"]
     }
   }
 }
 ```
 
-提供 `task_context`、`inspect`、`read_file`、`propose_changes`、`compile`、`validate` 和 `stop` 七个工具。MCP 初始化提供核心规则。`task_context` 提供实际 CUDA、失败信息和 `rules_path`，客户端可用 `read_file` 按路径读取规则和专项知识。`propose_changes` 提交实际变更后，由宿主自动重新编译并检验。正常编译和检验通过时直接返回结果。
+MCP 初始化提供核心规则。`task_context` 提供实际 CUDA、失败信息和 `rules_path`，`inspect` 查看编译管线，`read_file` 读取规则和组件。`cuda_ast` 分页查看实际 Clang AST，`read_generated` 按会话中的编译编号、行和列查看生成的 DSL。`propose_changes` 提交实际变更后，由宿主自动重新编译并检验。也可通过 `compile`、`validate` 或 `stop` 触发对应操作。正常编译和检验通过时直接返回结果。
 
 失败结果的 `kind`、`message` 以及适用时的 `stage`、`diagnostic_code` 位于顶层，操作数、行号和其他具体诊断位于 `details`。`no_progress` 的 `last_failure` 使用相同结构。
 
@@ -134,6 +167,6 @@ FP32 RMSNorm 支持已检查的行内平方和及 256 位向量读写。编译�
 
 单块单 tile 的 FlashAttention 路径检查共享暂存、异步拷贝及同步顺序，恢复四维 Q/K/V 和输出视图。计算保留 f32 点积与归一化、权重先转为 f16 的舍入点及 f16 输出。已实测的形状为 `(1, 1, 64, 64)`。多块或多 tile 注意力、因果遮罩、动态形状、其他低精度运算及 FP64 仍待扩充。
 
-内置检验器按 Bench 随包提供的固定形状和类型独立分配两侧缓冲区。原始 CUDA 与输出 DSL 分别与同一份独立高精度参考比较，全部达标才通过。浮点按合同使用容差，整数、索引及要求精确的值采用精确比较。浮点的 NaN 位置与无穷符号必须符合参考，正负零按数值相等。含 f16 输入时追加有限次正规数条件，配对选择追加并列值条件。
+内置检验器按输入合同的形状和类型独立分配两侧缓冲区。原始 CUDA 与输出 DSL 分别与同一份独立参考比较，全部达标才通过。浮点按合同使用容差，整数、索引及要求精确的值采用精确比较。浮点的 NaN 位置与无穷符号必须符合参考，正负零按数值相等。内置用例包含按 ABI 和算子选择的数值条件，显式合同逐组执行调用方提供的条件。
 
 当前状态、必要修改结论和实际测试结果统一维护在 [进度记录](PROGRESS.md)。中间文件使用后清理，记录不依赖历史运行文件。

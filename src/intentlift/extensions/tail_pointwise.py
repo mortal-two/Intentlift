@@ -2,6 +2,7 @@
 import math
 from intentlift.core.errors import require
 from . import cuda, signed_byte_pointwise
+from ._cuda_math import capture_math
 from ._cuda_ast import (INDEX_COMPARE, INDEX_OPERATORS, assignment, children,
                         index_values, qual_type, unwrap, walk)
 
@@ -11,15 +12,11 @@ def capture(parsed, context, registry):
     abi = contract['parameters']
     body = next(p for p in children(parsed['function']) if p['kind'] == 'CompoundStmt')
     statements = children(body)
-    # Retain the existing shared-memory scan route rather than capturing it as pointwise.
     if (len(statements) == 6 and statements[0]['kind'] == 'DeclStmt'
             and len(children(statements[0])) == 1
             and qual_type(children(statements[0])[0]) == 'float[]'
             and statements[3]['kind'] == 'CallExpr'):
         return cuda.capture(parsed, context, registry)
-    # A single-block total store belongs to the pre-existing pointwise capture.
-    # A guarded store, even if every launched lane passes its guard, needs the
-    # active-lane ownership proof below rather than split_body's total store.
     guarded = (bool(statements) and statements[-1]['kind'] == 'IfStmt'
                and all(s['kind'] == 'DeclStmt' for s in statements[:-1]))
     if (not abi or any(p['dtype'] != 'f32' for p in abi)
@@ -175,6 +172,8 @@ def capture(parsed, context, registry):
         if node['kind'] == 'UnaryOperator' and node.get('opcode') in {'+', '-'}:
             operand = expression(children(node)[0])
             return operand if node['opcode'] == '+' else {'op': 'neg', 'args': [operand]}
+        if node['kind'] == 'CallExpr':
+            return capture_math(node, expression)
         require(node['kind'] == 'BinaryOperator' and node.get('opcode') in registry.binary
                 and len(children(node)) == 2, 'unsupported guarded f32 expression')
         rule = registry.binary[node['opcode']]

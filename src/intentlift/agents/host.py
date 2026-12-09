@@ -1,12 +1,14 @@
 """Shared compiler Agent host. Every backend uses the same guarded tools."""
 import ast
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
 import threading
 from ..core.errors import LiftError, failure_diagnostic, require
 from ..core.extension_tree import fingerprint, publish_extensions, snapshot_extensions
+from ..core.frontend_compat import RULES_FILE, parse_overloads
 from ..core.sandbox import ROOT, PACKAGE, EXTENSIONS, KNOWLEDGE, VALIDATION, REFERENCE_PROJECTS, compiler_worker
 from .candidate_policy import IdentityDispatch
 
@@ -48,12 +50,21 @@ TEXT = {'type': 'string'}
 TOOLS = [
     function('task_context', 'Read the actual CUDA input, current failure, observations and rules file path.'),
     function('inspect', 'Query candidate component registrations and normal pipeline.'),
+    function('cuda_ast', 'Read resolved AST nodes for the current CUDA input. Definition 0 is the entry. Definition -1 lists reachable functions, record types and constants.',
+             {'definition': {'type': 'integer', 'minimum': -1},
+              'offset': {'type': 'integer', 'minimum': 0, 'maximum': 2147483647}},
+             ['definition', 'offset']),
     function('read_file', 'Read compiler/knowledge by repository-relative path, component filename or approved absolute path.', {'path': TEXT}, ['path']),
     function('propose_changes', 'Submit complete candidate extension files for automatic recompilation and runtime validation. Explain functional generality and preservation.',
              {'files': {'type': 'array', 'items': {'type': 'object',
                         'properties': {'path': TEXT, 'content': TEXT}, 'required': ['path', 'content'], 'additionalProperties': False}},
               'functional_basis': TEXT, 'preservation_analysis': TEXT}, ['files', 'functional_basis', 'preservation_analysis']),
-    function('compile', 'Run normal compiler pipeline on the candidate extensions.'),
+    function('compile', 'Run the normal compiler on the candidate extensions. Large DSL outputs are accessible through read_generated.'),
+    function('read_generated', 'Read a bounded line and column window from DSL produced during this session.',
+             {'attempt': {'type': 'integer', 'minimum': 1},
+              'line': {'type': 'integer', 'minimum': 1, 'maximum': 2147483647},
+              'column': {'type': 'integer', 'minimum': 1, 'maximum': 2147483647}},
+             ['attempt', 'line', 'column']),
     function('validate', 'Recompile current candidate and run the protected runtime validator on the exact generated DSL.'),
     function('stop', 'Report evidence for no progress, forbidden boundary, or proven DSL expression obstacle.',
              {'kind': {'type': 'string', 'enum': sorted(STOP_KINDS)}, 'evidence': TEXT,
@@ -77,6 +88,9 @@ class AgentHost:
         self.needs_repair = True
         self.failure = {}
         self.last_failure = None
+        self.source_diagnosed = False
+        self.source_ast = None
+        self.source_ast_rules = None
         self.tool_calls = 0
         self.seen_idle = set()
         self.failed_states = set()
@@ -92,9 +106,12 @@ class AgentHost:
 
     def compile(self):
         self.attempt += 1
-        result = compiler_worker({**self.request, 'extension_root': str(self.candidate)}, diagnose_source=not self.failure)
+        has_structure = self.source_diagnosed or 'input_structure' in self.failure.get('details', {})
+        result = compiler_worker({**self.request, 'extension_root': str(self.candidate)},
+                                 diagnose_source=not has_structure)
+        self.source_diagnosed = has_structure or 'input_structure' in result.get('details', {})
         record = {k: v for k, v in result.items() if k != 'dsl'}
-        record.update({'action': 'compile'})
+        record.update({'action': 'compile', 'attempt': self.attempt})
         self.observations.append(record)
         if result.get('ok'):
             path = self.work / f'generated_{self.attempt}.intent.py'
@@ -102,18 +119,44 @@ class AgentHost:
             result['dsl_path'] = str(path)
         return result
 
+    def read_source_ast(self, definition, offset):
+        from .source_ast import describe_ast
+
+        rules_file = self.candidate / RULES_FILE
+        rules = rules_file.read_bytes() if rules_file.exists() else b''
+        if self.source_ast is None or rules != self.source_ast_rules:
+            result = compiler_worker({**self.request, 'action': 'source_ast',
+                                      'extension_root': str(self.candidate)})
+            if not result['ok']:
+                return result
+            self.source_ast = result['parsed']
+            self.source_ast_rules = rules
+        return describe_ast(self.source_ast, definition, offset)
+
+    def read_generated(self, attempt, line, column):
+        path = self.work / f'generated_{attempt}.intent.py'
+        if attempt > self.attempt or not path.is_file():
+            return LiftError('extension_invalid', 'no generated DSL for this compilation attempt',
+                             attempt=attempt).record()
+        with path.open() as source:
+            window = [
+                {'line': n, 'text': content.rstrip('\n')[column - 1:column + 599]}
+                for n, content in enumerate(islice(source, line - 1, line + 10), line)
+            ]
+        return {'ok': True, 'attempt': attempt, 'column': column, 'lines': window}
+
     def validate(self):
         self.check_protected()
         result = self.compile()
         if not result.get('ok'):
-            return result
+            return {**result, 'attempt': self.attempt}
         dsl_path = result['dsl_path']
         validated = result['compiler_sha256']
         result = self.validator.validate(dsl_path, self.work / f'validation_{self.attempt}', generated=True)
         if not result.get('ok') and result.get('kind') in REPAIR_KINDS:
             self.needs_repair = True
         self.check_protected()
-        self.observations.append({'action': 'validate', 'compiler_sha256': validated,
+        self.observations.append({'action': 'validate', 'compiler_sha256': validated, 'attempt': self.attempt,
                                   'ok': result['ok'], **failure_diagnostic(result)})
         if result.get('ok'):
             require(self.changes or not self.needs_repair, 'Agent must explain a general compiler change before acceptance', 'boundary_required')
@@ -121,7 +164,7 @@ class AgentHost:
             self.accepted = {**result, 'compiler_sha256': published,
                              'dsl_path': dsl_path,
                              'accepted_components': sorted({f for change in self.changes for f in change['files']})}
-        return result
+        return {**result, 'attempt': self.attempt}
 
     def check_protected(self):
         for path, digest in self.protected.items():
@@ -183,12 +226,15 @@ class AgentHost:
         for item in files:
             relative = Path(item['path'])
             require(len(relative.parts) == 1 and relative.name not in {'__init__.py', '.', '..'}
-                    and (relative.suffix == '.py' or relative.name == 'pipeline.json'),
-                    'only direct extension Python files and pipeline.json are writable', 'boundary_required')
+                    and (relative.suffix == '.py' or relative.name in {'pipeline.json', RULES_FILE}),
+                    'only direct extension Python files and supported extension declarations are writable',
+                    'boundary_required')
             content = item['content']
             require(len(content) <= 200_000, 'component too large', 'boundary_required')
             if relative.suffix == '.py':
                 IdentityDispatch(relative.name).visit(ast.parse(content))
+            elif relative.name == RULES_FILE:
+                parse_overloads(content)
             else:
                 data = json.loads(content)
                 require(isinstance(data, list) and data and all(isinstance(x, str) for x in data),
@@ -208,15 +254,24 @@ class AgentHost:
             return {'ok': True, **self.context()}
         if name == 'inspect':
             return compiler_worker({'action': 'inspect', 'extension_root': str(self.candidate)})
+        if name == 'cuda_ast':
+            return self.read_source_ast(**args)
         if name == 'read_file':
             return self.read_file(**args)
+        if name == 'read_generated':
+            return self.read_generated(**args)
         if name == 'propose_changes':
             proposed = self.propose_changes(**args)
             if proposed['changed']:
                 return {**proposed, **self.validate(), 'validation_triggered': True}
             return proposed
         if name == 'compile':
-            return self.compile()
+            result = self.compile()
+            if result.get('ok') and len(result['dsl']) > 12_000:
+                dsl = result.pop('dsl')
+                result.pop('dsl_path')
+                result.update(dsl_lines=dsl.count('\n'), dsl_preview=dsl[:1_200])
+            return {**result, 'attempt': self.attempt}
         if name == 'validate':
             return self.validate()
         if name == 'stop':
@@ -271,14 +326,17 @@ class AgentHost:
         errors = list(Draft202012Validator(schemas[name]).iter_errors(args))
         if errors:
             return LiftError('extension_invalid', errors[0].message[:1000]).record()
-        if (self.accepted is not None or self.stopped is not None) and name not in {'task_context', 'inspect', 'read_file'}:
+        if (self.accepted is not None or self.stopped is not None) and name not in {
+                'task_context', 'inspect', 'read_file', 'cuda_ast', 'read_generated'}:
             return self.accepted or self.stopped
         self.check_protected()
         self.tool_calls += 1
         try:
             result = self.dispatch(name, args)
-        except LiftError:
-            raise
+        except LiftError as exc:
+            if exc.kind not in REPAIR_KINDS:
+                raise
+            result = exc.record()
         except (ValueError, TypeError, KeyError, SyntaxError) as exc:
             result = LiftError('extension_invalid', str(exc)[:1000]).record()
         if name in {'compile', 'validate', 'propose_changes'} and not result.get('ok') and result.get('kind') in REPAIR_KINDS:
