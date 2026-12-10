@@ -201,6 +201,13 @@ class Interpreter:
                 return Ptr(a.slot, a.offset + (1 if op == '+' else -1)*self.integer(b)*a.width, a.width, a.base)
             if type(a) in {int, bool} and type(b) in {int, bool}:
                 if op in INDEX_COMPARE: return INDEX_COMPARE[op](a, b)
+                if op == '/':
+                    need(ty(cs[0]) == ty(cs[1]) == t and t in {'int', 'unsigned int', 'long'},
+                         'SIMT integer division types', operand_types=[ty(z) for z in cs], result_type=t)
+                    need(b != 0, 'SIMT integer division by zero')
+                    # C++ truncates toward zero, unlike Python floor division.
+                    q = abs(a) // abs(b)
+                    return self.checked(-q if (a < 0) != (b < 0) else q, t)
                 need(op in INDEX_OPERATORS, 'unsupported SIMT integer operation', opcode=op)
                 need(op not in {'<<', '>>'} or a >= 0 and 0 <= b < 32, 'invalid SIMT shift')
                 need(op != '%' or a >= 0 and b > 0, 'unsupported SIMT remainder domain')

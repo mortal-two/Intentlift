@@ -191,11 +191,17 @@ def capture(parsed,context,registry):
     if result is not None: return result
     result=capture_warp(parsed)
     if result is not None: return result
+    from . import _shared_scalar
+    result=_shared_scalar.capture(parsed)
+    if result is not None: return result
     return T.capture(const_grid_locals.run(bf16_pointwise.capture(parsed,context,registry),context,registry),context,registry)
 
 
 def emit(program,context,registry):
     e=program['expression']
+    if e['op']=='block_scalar_ssa':
+        from . import _shared_scalar
+        return _shared_scalar.emit(program)
     if e['op']=='integer_stream':
         from .integer_members import emit as emit_integer
         return emit_integer(program,context,registry)
