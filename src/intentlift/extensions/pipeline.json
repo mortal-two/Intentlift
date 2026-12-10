@@ -1,1 +1,1 @@
-["cuda.parse", "cuda.bf16_pointwise", "cuda.const_grid_locals", "cuda.typed_byte_simt", "intentdsl.typed_byte_simt"]
+["cuda.parse", "cuda.warp_byte", "intentdsl.warp_byte"]

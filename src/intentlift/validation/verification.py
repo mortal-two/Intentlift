@@ -45,6 +45,17 @@ def read_case(path):
         require(False, 'verification case data is unavailable', 'reference_unavailable')
 
 
+def check_input_ranges(parameters, name, values):
+    for parameter in parameters:
+        bounds = parameter.get('input_range')
+        if bounds is not None:
+            slot = parameter['position']
+            low, high = int(values[slot].min()), int(values[slot].max())
+            require(bounds[0] <= low <= high <= bounds[1], 'verification input violates its declared range',
+                    'source_contract_invalid', verification_case=name, parameter=slot,
+                    expected=bounds, observed=[low, high])
+
+
 def decode_case(data, parameters, name):
     input_keys = {f"input_{p['position']}": p for p in parameters if p['mode'] != 'output'}
     expected_keys = {f"expected_{p['position']}": p for p in parameters if p['mode'] != 'input'}
@@ -67,6 +78,7 @@ def decode_case(data, parameters, name):
                     expected[slot] = Expected(np.ascontiguousarray(array))
     except (AttributeError, EOFError, OSError, TypeError, ValueError, BadZipFile):
         require(False, f'{name} must be an NPZ archive of numeric arrays', 'source_contract_invalid')
+    check_input_ranges(parameters, name, values)
     return values, expected
 
 
@@ -100,6 +112,7 @@ def validation_cases(contract):
     files = contract.get('case_files')
     if files is None:
         for name, values in inputs(contract):
+            check_input_ranges(contract['parameters'], name, values)
             yield name, values, evaluate(contract, values, STORAGE_DTYPES)
         return
     for name, path in files.items():

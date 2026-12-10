@@ -3,7 +3,7 @@ import copy
 from . import _segmented_shared_dot, dot_reduction, dot_emit, _typed_grid_members, _packed_half_members, _float_vector_tile
 from ._cuda_ast import children, qual_type, walk
 from intentlift.core.errors import require
-from intentlift.core.dsl_output import parallel_headers
+from ._dsl_emit import parallel_headers
 
 def capture(parsed, context, registry):
     fn=parsed['function'];abi=parsed['contract']['parameters']

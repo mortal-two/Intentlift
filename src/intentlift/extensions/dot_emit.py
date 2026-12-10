@@ -1,7 +1,7 @@
 """Emit checked warp-local schedules and shared-dot schedules."""
 import traceback
 from intentlift.core.errors import require
-from intentlift.core.dsl_output import parallel_headers
+from ._dsl_emit import parallel_headers
 from . import intentdsl, _shared_float_emit, _ordered_gather, _ordered_scatter
 
 def select_member(lines, values, coordinate, indent):

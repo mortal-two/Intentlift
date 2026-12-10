@@ -4,7 +4,7 @@ import math
 import operator
 from intentlift.core.errors import require
 from ._cuda_ast import children,qual_type,walk,callee,callee_declaration
-from intentlift.core.dsl_output import parallel_headers
+from ._dsl_emit import parallel_headers
 
 OPS={'+':operator.add,'-':operator.sub,'*':operator.mul,'>>':operator.rshift}
 def need(ok,msg,**kw):require(ok,msg,kind='capability_missing',**kw)

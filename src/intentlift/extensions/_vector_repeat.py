@@ -2,7 +2,7 @@
 import math
 from ._cuda_ast import children, qual_type, callee, callee_declaration, INDEX_COMPARE
 from ._ordered_gather import integer, bare, decl, ref, Miss, check
-from intentlift.core.dsl_output import parallel_headers
+from ._dsl_emit import parallel_headers
 
 
 def strip(n):

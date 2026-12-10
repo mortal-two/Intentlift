@@ -6,7 +6,7 @@ import itertools
 import math
 import re
 from intentlift.core.errors import LiftError, require
-from intentlift.core.dsl_output import parallel_headers
+from ._dsl_emit import parallel_headers
 from ._cuda_ast import children, walk, qual_type, callee, callee_declaration, source_spelling, INDEX_OPERATORS, INDEX_COMPARE
 from . import simt_members
 

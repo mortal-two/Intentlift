@@ -10,6 +10,8 @@ class ResponsesBackend:
     def __init__(self, model):
         self.model = model
         self.calls = 0
+        effort = os.environ.get('LIFT_API_REASONING_EFFORT')
+        self.options = {'reasoning': {'effort': effort}} if effort else {}
 
     def start(self, instructions, context):
         from openai import OpenAI
@@ -24,7 +26,7 @@ class ResponsesBackend:
         self.calls += 1
         try:
             response = self.client.responses.create(model=self.model, instructions=self.instructions,
-                    tools=TOOLS, parallel_tool_calls=False, input=self.history)
+                    tools=TOOLS, parallel_tool_calls=False, input=self.history, **self.options)
         except OpenAIError as exc:
             raise LiftError('api_failure', 'Responses request failed: ' + type(exc).__name__,
                             api_calls=self.calls, http_status=getattr(exc, 'status_code', None)) from None

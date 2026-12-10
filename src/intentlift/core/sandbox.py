@@ -65,13 +65,15 @@ def compiler_worker(request, *, diagnose_source=False):
                 frontend['nvcc'] = str(Path(nvcc).resolve()) if nvcc else request['nvcc']
                 if nvcc:
                     inputs.append(nvcc)
+            if request.get('action') == 'cuda_dependencies':
+                return run_worker({'action': 'cuda_dependencies', 'input': frontend}, inputs)
             parsed = run_worker({'action': 'parse', 'input': frontend, **destination}, inputs)
             if request.get('action') == 'source_ast':
                 return parsed
             result = (run_worker({'parsed': parsed['parsed'], **destination}, [extension_root])
                       if parsed.get('ok') else parsed)
             if diagnose_source and parsed.get('ok') and result.get('kind') in {'capability_missing', 'extension_invalid'}:
-                from .cuda_input import describe_structure
+                from ..agents.source_ast import describe_structure
 
                 result.setdefault('details', {})['input_structure'] = describe_structure(parsed['parsed'])
     return {**result, 'compiler_sha256': compiled_from}

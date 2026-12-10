@@ -8,7 +8,7 @@ import math
 import operator
 from ._cuda_ast import children, qual_type, walk, callee
 from . import bounded_half, bounded_scalar, half_cast_syntax
-from intentlift.core.dsl_output import parallel_headers, select_ranges
+from ._dsl_emit import parallel_headers, select_ranges
 
 class Unmatched(Exception):
     pass

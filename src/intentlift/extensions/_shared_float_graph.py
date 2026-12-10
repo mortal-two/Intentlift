@@ -6,7 +6,7 @@ rejects effects it cannot model rather than inferring an operator from its name.
 import math
 import operator
 from intentlift.core.errors import require
-from intentlift.core.dsl_output import parallel_headers
+from ._dsl_emit import parallel_headers
 from ._cuda_ast import children, qual_type, callee, callee_declaration
 
 

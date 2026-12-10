@@ -15,6 +15,8 @@ Intentlift 使用 cuTile 1.6、PyTorch CUDA、CUDA Driver bindings、OpenAI SDK 
 
 固定 CUDA 前端遇到可定位的 SDK 内建重载缺口时，先用 nvcc 编译原始 Kernel。确认属于 Clang 兼容缺口后，Agent 可以在 `extensions/frontend_compat.json` 增减带类型的内建声明，并补对应的转换能力。固定前端只为匹配的诊断生成临时声明并重新解析。扩展的保留仍由原始 CUDA 与生成 DSL 的内置数值检验决定。
 
+Agent 可在 `extensions/frontend_ast.json` 补充 AST 声明类别、成员引用收集、源码原文保留和 Clang 警告重试规则。固定前端根据这些规则从同一次解析的 AST 收集真实定义，并按声明 ID 绑定。IntentDSL 的循环和表达式发射策略在编译扩展中，验证器按受保护的 IntentDSL 接口检查输出。
+
 在自己的环境安装 `python -m pip install .` 后可直接调用 `intentlift`。从本仓库根目录运行的示例如下。
 
 ```bash
@@ -29,6 +31,8 @@ export LIFT_PYTHON=/path/to/intentlift-env/bin/python
 ```
 
 默认 API Agent 从 `OPENAI_API_KEY`、`OPENAI_BASE_URL` 读取连接配置。模型优先使用 `--model`，其次使用 `OPENAI_MODEL`，两者均未设置时使用 `gpt-6.1-sol`。通过 --agent-backend 显式选择其他入口，不因失败自动切换接口、模型或调用方式。凭据不进入编译或检验 worker。
+
+Responses 接口的调用方可选用 `LIFT_API_REASONING_EFFORT` 指定服务端支持的推理强度，例如 `high`。未设置时采用服务端默认值。
 
 ```bash
 "$LIFT_PYTHON" -m intentlift.cli run \

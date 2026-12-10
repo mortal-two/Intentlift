@@ -5,7 +5,7 @@ import struct
 from . import tile_members as fallback
 from ._cuda_ast import children as ch, walk, qual_type as qt, callee, callee_declaration, source_spelling
 from intentlift.core.errors import require
-from intentlift.core.dsl_output import parallel_headers, select_ranges
+from ._dsl_emit import parallel_headers, select_ranges
 
 class Unmatched(Exception):
     pass

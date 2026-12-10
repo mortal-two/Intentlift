@@ -6,7 +6,7 @@ first-block substitution is used.
 """
 import math
 from intentlift.core.errors import require
-from intentlift.core.dsl_output import parallel_headers
+from ._dsl_emit import parallel_headers
 from ._cuda_ast import children, qual_type, unwrap, walk, ordered_body, INDEX_COMPARE
 
 INTEGER = {'int', 'unsigned int', 'uint64_t', 'unsigned long', 'unsigned long long', 'unsigned long int', 'long unsigned int', 'const int', 'const unsigned int'}

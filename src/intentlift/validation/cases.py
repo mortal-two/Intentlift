@@ -90,6 +90,18 @@ def describe_source(source, metadata, base, tilelang_root):
     require(all(type(p.get('position')) is int and p['position'] == i for i, p in enumerate(abi)),
             'parameter positions must be contiguous', 'source_contract_invalid')
     require(any(p['mode'] != 'input' for p in abi), 'no observable outputs', 'source_contract_invalid')
+    for parameter in abi:
+        if 'input_range' not in parameter:
+            continue
+        bounds = parameter['input_range']
+        dtype = parameter['dtype']
+        require(parameter['mode'] != 'output' and dtype in INTEGER_DTYPES
+                and isinstance(bounds, list) and len(bounds) == 2 and all(type(value) is int for value in bounds),
+                'input_range requires two integer endpoints on an input or InOut view',
+                'source_contract_invalid', parameter=parameter['position'])
+        limits = np.iinfo(INTEGER_DTYPES[dtype])
+        require(limits.min <= bounds[0] <= bounds[1] <= limits.max, 'input_range exceeds the storage type',
+                'source_contract_invalid', parameter=parameter['position'])
     if explicit:
         require(all(isinstance(p.get('name'), str) and re.fullmatch(r'[A-Za-z_]\w*', p['name']) for p in abi)
                 and len({p['name'] for p in abi}) == len(abi),

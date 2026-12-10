@@ -6,7 +6,7 @@
 
 - Intentlift 以 CUDA 为唯一前端，输出 IntentDSL 源码。输入合同、运行时执行与数值判定均内置，普通编译和 Agent 候选验收可以在未安装或检出 lift-bench 的环境完成。项目边界和运行规则见 [AGENTS.md](AGENTS.md)。
 - lift-bench 从外部调用 Intentlift 公开命令，提供用例目录、批量回归和独立复验。CompilerInfra-lift 独立维护固定机制与结构参考。
-- 固定 CUDA 前端在独立 worker 解析原始输入。转换 worker 收到整理后的 AST、参数 ABI、启动布局及通过声明 ID 绑定的可达 CUDA 源文件内定义。已在拼接、在线 Softmax 和行列盒式滤波确认拿到对应辅助函数体，在线 Softmax 同时取得 `SumMax` 的成员声明。库调用的限定名和模板拼写由对应 AST 节点保留。
+- 固定 CUDA 前端在独立 worker 解析原始输入，校验源码归属并在同一解析中按声明 ID 绑定定义。Agent 可通过 `frontend_ast.json` 扩充声明类别、成员引用收集、原文保留和 Clang 警告重试规则。用 8 个 NVIDIA 归约原始合同核对，隔离候选只更新这份规则后，转换 worker 均能取得对应的 `CXXConversionDecl` 函数体。生成循环和区间选择表达式的实现已移入可修改的编译扩展，视图维度语法仍由编译和独立验证共用。
 - 完整运行自动清理编译、验证和候选产物。经过验证的 DSL 返回调用者，显式指定输出路径时可保留。
 
 ## CUDA 输入库
@@ -15,9 +15,9 @@
 | --- | --- |
 | 原始数据集及启动变体 | Bench 绑定 51 个 CUDA 快照，51 个通过、0 个未通过。3 个 FP16 Softmax 启动变体均有两套验证各 40/40 的通过记录。 |
 | 公开 CUDA 源码 | 固定收录 BabelStream、CCCL、NVIDIA CUDA Samples、CUTLASS、FlashInfer、HeCBench 和 RAJAPerf。索引识别 8,012 个定义位置、7,913 段不同定义文本，包含模板、库内部入口、生成源码和测试。 |
-| 公开 CUDA 可运行输入 | 137 份固定 ABI 输入，其中 137 个通过、0 个未通过。最新通过包括 6 个 LayerNorm、3 个在线 warp Softmax、4 个行列盒式滤波、6 个 FP16 ReLU 梯度 vec2/vec8 及 2 个三维拼接。 |
+| 公开 CUDA 可运行输入 | 140 份固定 ABI 输入。最新全量复核中，132 份通过，其中 93 份直接通过、39 份经 Agent 扩充后通过。其余 8 份在交付 DSL 前停止。两 tile 因果 FlashAttention、三分区原地扫描和两段 K tile 的 BF16 混合精度 GEMM 均由固定基线通过。 |
 
-lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 137 个输入的 CUDA 源码和元数据摘要。188 个输入合同和 Intentlift 内置合同保持一致。公开输入的上游版本和许可证随 Bench 发布。
+lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 140 个输入的 CUDA 源码和元数据摘要。191 个输入合同使用同一公开入口。新增三份合同随 Bench 分发 15 组固定输入和独立参考输出。公开输入的上游版本和许可证随 Bench 发布。
 
 ## 编译器能力
 
@@ -29,12 +29,15 @@ lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 137 个输入�
 | 归一化与卷积 | FP32 RMSNorm 撤除整段模板后，由通用转换按每条 CUDA 语句保留有序私有累加与 256 位打包读写，正式版本内置及外部各通过 5/5。FP16 卷积撤除整段模板后，按异步组、条件填零和块同步证明共享读取来源，再逐语句转换 FP32 累加。Agent 候选和合入版复验均各通过 6/6。 |
 | FlashAttention | 撤除整算子模板后，通用转换按字节追踪暂存与向量转换，从 CUDA 语句导出点积和归约，并核对完整启动域的写回。Agent 候选和合入版的内置检验及 Bench 复验均各通过 6/6。 |
 
-当前缺口包括带尾部的扫描、跨块通信、多 tile 注意力、因果遮罩、其他卷积调度、动态形状与更一般的访存，以及 FP64、更多低精度运算、窄整数写回、其他整数位宽和布尔参数。FP16 `core/softmax` 的扩展按完整启动域逐块核对全局读写地址和活动写入线程，经内置检验 40/40、Bench 独立复验 40/40 后由正式编译器接纳。同一扩展复跑时，两套检验均再次通过 40/40，未调用 Agent。
+带因果遮罩的两 tile 注意力和两段 K tile 的 BF16 混合精度 GEMM 已在正式版本双验通过。带尾部的三分区跨块原地排他扫描通过对逻辑分区、不同状态发布顺序及实际成员地址的验证，生成保留三个 InOut 的有序 DSL。其他缺口包括更多卷积调度、动态形状、更一般的访存，以及 FP64、更多低精度运算、窄整数写回、其他整数位宽和布尔参数。FP16 `core/softmax` 的扩展按完整启动域逐块核对全局读写地址和活动写入线程，经内置检验 40/40、Bench 独立复验 40/40 后由正式编译器接纳。同一扩展复跑时，两套检验均再次通过 40/40，未调用 Agent。
 
 ## 内置检验与 Bench 回归
 
-- Intentlift 与 lift-bench 统一使用 `--contract` 运行。188 个随包合同均能由两边读取，目录外合同可提供独立数据。通过 Bench 的多合同批次验证，`core/vector_add`、FP16 Softmax 启动特化和目录外 NVIDIA 向量加法的内置及外部验证分别通过 5/5、40/40 和 2/2。目录外合同改错独立参考值时，两端均返回 `source_result_mismatch`。
-- 188 个快照累计全部通过。原先未通过的 25 个用例用同一份合入版复跑，内置及 Bench 各通过 134/134 组条件，均未调用 Agent。这 25 个用例首次双验通过时，16 个调用 Agent，9 个直接复用已有编译能力。向量加法和分段扫描用同一版分别通过两套检验各 5/5 和 6/6。其余样例沿用已有结果，其中 FP16 Softmax 及 half2 GELU 的代表回归分别通过两套检验各 40/40 和 6/6。外部 Bench 遮蔽且不可导入时，真实 `vector_add` 在 CUDA 路径、`vector_mul` 在 CPU 路径分别通过 5/5。无 Bench 的独立 wheel 安装环境也跑通 `describe`、`run` 和 `validate`，共享内存拷贝的编译与单独复验各通过 5/5。
+- Intentlift 与 lift-bench 统一使用 `--contract` 运行。191 个随包合同均能由两边读取，目录外合同可提供独立数据。通过 Bench 的多合同批次验证，`core/vector_add`、FP16 Softmax 启动特化和目录外 NVIDIA 向量加法的内置及外部验证分别通过 5/5、40/40 和 2/2。目录外合同改错独立参考值时，两端均返回 `source_result_mismatch`。
+- 2026-12-09 全量复核完成 191/191，183 例通过、8 例未通过。初始编译器摘要 `950549237bb1`。直接通过 144 例，内置与 Bench 各通过 875 组条件。正常流程触发 `gpt-6.1-sol` 后，39 例在各自的编译器副本中双验通过，内置与 Bench 各通过 195 组条件。剩余 8 例均为 `nvidia_reduce0` 至 `nvidia_reduce3`，Agent 介入后仍以 `boundary_required` 停在 DSL 交付前。前端结果保留了 `operator float *` 的调用和声明引用，但缺少对应函数体。报告逐例保留首次通过及本轮 Agent 调用记录。
+- 前端规则入口调整后的专项复核中，向量加法、在线 Softmax、跨块排他扫描和 `warp1` LayerNorm 均通过内置和 Bench 各 5/5，未调用 Agent。独立编译器副本的 `nvidia_reduce0_117` 从正常入口触发 Agent，扩充后双验各通过 5/5。该候选仅在专项复核的副本中验收。其余 7 个归约合同已核对 AST 函数体绑定，尚未重新进行端到端双验。
+- 外部 Bench 遮蔽且不可导入时，真实 `vector_add` 在 CUDA 路径、`vector_mul` 在 CPU 路径分别通过 5/5。无 Bench 的独立 wheel 安装环境已跑通 `describe`、`run` 和 `validate`，共享内存拷贝的编译与单独复验各通过 5/5。
+- 三份新增输入的原始 CUDA 分别通过独立参考 5/5。BF16 GEMM 首次由 API Agent 扩充后双验各通过 5/5，正式合入复跑各 5/5 且未调用 Agent。因果 FlashAttention 首次由 API Agent 扩充后双验各通过 5/5，合入同版复跑两份新用例和四份已有代表，内置和 Bench 各通过 31/31 组，均未调用 Agent。跨块扫描用默认 `gpt-6.1-sol` 完成编译扩展，首次通过时调用 API Agent，内置及 Bench 各精确通过 5/5。合入版复跑扫描、i64 向量加法和既有块内排他扫描，两套各通过 5/5、5/5、4/4，均未调用 Agent。两套执行器将 `I.i64(...)` 归入非法生成语法，真实 i64 向量加法的合法 index 到 i64 转换各通过 5/5。
 - CUDA 与 DSL 各自同独立参考比较，两侧均达标才通过。浮点参考使用 FP64 计算，按算子规定保留显式转换，并依输出存储类型舍入。FP32 默认 `atol=1e-6, rtol=1e-5`，FP16 为 `1e-5, 1e-3`，BF16 为 `1e-5, 1.6e-2`。整数、索引和精确重排逐元素比较。线性归约及已覆盖的单 tile FlashAttention 使用按输入推导的舍入误差界。
 - 内置验证条件按 ABI 和算子定义域生成，覆盖固定种子、边界值，以及适用时的次正规数、归约抵消和索引并列等条件。报告区分 CUDA 与 DSL 误差，含绝对误差、相对误差、ULP 及首个超差位置。外部 Bench 回归已覆盖 `core/vector_add`、`types/vector_add_i64`、`public/nvidia_vectoradd_259` 和 `public/nvidia_copysharedmem_64x64`，内置检验和外部复验均通过 20/20，输入、源码和产物摘要吻合。
 - 编译器发射和内置执行器共用并行域的静态视图维度接口。已用真实生成物核对并行域诊断，裸整数边界在编译器产物路径返回可修复错误，诊断带行号、实际边界与对应视图维度。
@@ -48,6 +51,7 @@ lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 137 个输入�
 
 - Responses API 是默认入口，默认模型为 `gpt-6.1-sol`，可用 `--model` 或 `OPENAI_MODEL` 覆盖。Responses API、Chat Completions、MiniSWE 和 Codex CLI 均曾完成真实能力扩充及 5/5 组验证。外部 MCP 已通过实际客户端工具调用、真实编译和验证。Claude Code 和 Gemini CLI 已验证官方客户端的参数与 MCP 连接，认证后的模型修复尚待实测。
 - Agent 的 `cuda_ast` 工具对当前输入分页返回真实节点、直接实参与声明绑定，按候选的 CUDA 兼容声明重新解析。已用真实辅助函数调用检验入口和函数定义的索引一致性。Responses 调用网关失败时记录 HTTP 状态，并使用 SDK 的瞬时故障重试。
+- Agent 可通过 Clang 的实际依赖清单分页核对当前 CUDA 头文件，并按匹配文本修改候选扩展。失败诊断保留注册组件和显式回退链。主动报告无进展时先复核同一会话内的可验证下一步。已用真实 FlashAttention、BF16 GEMM 以及跨块扫描分别核对依赖工具与停止诊断。同一次 Clang AST 还保留源文件内联 asm 的原文及原有操作数绑定，已用跨块扫描中的 warp lane 查询核对。
 - `compile` 对大产物返回预览，`read_generated` 可按本会话的编译编号和诊断位置读取局部 DSL。已用真实 17×257 LayerNorm 的 3,094 行产物核对读取范围。无法证明的生成下标保留视图、表达式和位置，并进入 Agent 修复。Bench 摘要保留 Agent 的调用状态、后端及停止证据，测试记录逐例记录首次通过和合入后复跑的调用状态。
 - 正常入口在报告能力缺失、生成错误或验证不通过等可修复问题时调用 Agent。候选只修改编译扩展，实际变更提交后由宿主自动重新编译并内置检验。无 Bench 环境实跑 `nvidia_copysharedmem_64x64`，默认 Responses Agent 通过 5/5 组后原子接受候选。已通过真实并发验证确认基线过期的候选会被拒绝。
 - 扩展返回未知错误类别时，编译 worker 以 `extension_invalid` 交回 Agent，并保留原始类别与阶段诊断。固定前端的错误仍单独分类。已检查将 Clang `CXXConstructExpr` 误填为错误类别时的返回字段。

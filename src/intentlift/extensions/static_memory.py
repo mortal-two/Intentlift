@@ -1,6 +1,6 @@
 """Bounded static address interpretation and fully checked member routing."""
 import math
-from intentlift.core.dsl_output import parallel_headers, select_ranges
+from ._dsl_emit import parallel_headers, select_ranges
 from ._cuda_ast import children, walk, callee
 from .simt_members import Interpreter, Ptr, ty, need
 from . import bounded_f32

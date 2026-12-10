@@ -1,6 +1,6 @@
 """Representation contracts and registered stages; no product-specific semantics."""
 from dataclasses import dataclass
-from .errors import LiftError, require
+from .errors import LiftError, failure_diagnostic, require
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,14 @@ class Registry:
                 require(valid is not False, f"representation {stage.produces} rejected", "extension_invalid")
             except LiftError as exc:
                 exc.details.setdefault("stage", stage.name)
+                exc.details.setdefault("component", self.locations[f"{id(self.stages)}:{stage.name}"])
+                causes = []
+                cause = exc.__cause__
+                while isinstance(cause, LiftError) and len(causes) < 8:
+                    causes.append(failure_diagnostic(cause.record()))
+                    cause = cause.__cause__
+                if causes:
+                    exc.details.setdefault("causes", causes)
                 raise
         return value
 

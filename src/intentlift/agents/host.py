@@ -9,12 +9,15 @@ import threading
 from ..core.errors import LiftError, failure_diagnostic, require
 from ..core.extension_tree import fingerprint, publish_extensions, snapshot_extensions
 from ..core.frontend_compat import RULES_FILE, parse_overloads
+from ..core.frontend_rules import AST_RULES_FILE, parse_ast_rules
 from ..core.sandbox import ROOT, PACKAGE, EXTENSIONS, KNOWLEDGE, VALIDATION, REFERENCE_PROJECTS, compiler_worker
 from .candidate_policy import IdentityDispatch
+from .cuda_headers import CudaHeaders
 
 
 STOP_KINDS = {'no_progress', 'boundary_required', 'dsl_expression_obstacle'}
 REPAIR_KINDS = {'capability_missing', 'extension_invalid', 'generated_program_invalid', 'result_mismatch'}
+FRONTEND_RULES = {RULES_FILE: parse_overloads, AST_RULES_FILE: parse_ast_rules}
 
 
 def semantic_state(root):
@@ -47,18 +50,28 @@ def function(name, description, properties=None, required=None):
 
 
 TEXT = {'type': 'string'}
+OFFSET = {'type': 'integer', 'minimum': 0, 'maximum': 2147483647}
 TOOLS = [
     function('task_context', 'Read the actual CUDA input, current failure, observations and rules file path.'),
     function('inspect', 'Query candidate component registrations and normal pipeline.'),
     function('cuda_ast', 'Read resolved AST nodes for the current CUDA input. Definition 0 is the entry. Definition -1 lists reachable functions, record types and constants.',
              {'definition': {'type': 'integer', 'minimum': -1},
-              'offset': {'type': 'integer', 'minimum': 0, 'maximum': 2147483647}},
+              'offset': OFFSET},
              ['definition', 'offset']),
+    function('list_cuda_headers', 'List headers actually included by this CUDA input. Use an empty query for all paths, or filter by a path substring. Use offset 0 for the first page.',
+             {'query': TEXT, 'offset': OFFSET}, ['query', 'offset']),
+    function('read_cuda_header', 'Read an indexed CUDA dependency by line windows. With a query, return matching lines and their numbers. Without a query, offset is the first line minus one.',
+             {'index': OFFSET, 'query': TEXT, 'offset': OFFSET}, ['index', 'query', 'offset']),
     function('read_file', 'Read compiler/knowledge by repository-relative path, component filename or approved absolute path.', {'path': TEXT}, ['path']),
     function('propose_changes', 'Submit complete candidate extension files for automatic recompilation and runtime validation. Explain functional generality and preservation.',
              {'files': {'type': 'array', 'items': {'type': 'object',
                         'properties': {'path': TEXT, 'content': TEXT}, 'required': ['path', 'content'], 'additionalProperties': False}},
               'functional_basis': TEXT, 'preservation_analysis': TEXT}, ['files', 'functional_basis', 'preservation_analysis']),
+    function('edit_extensions', 'Replace uniquely matching source text in existing candidate extension files. The edit group is checked, compiled and validated just like complete file proposals.',
+             {'edits': {'type': 'array', 'items': {'type': 'object', 'properties': {
+                         'path': TEXT, 'old_text': TEXT, 'new_text': TEXT},
+                         'required': ['path', 'old_text', 'new_text'], 'additionalProperties': False}},
+              'functional_basis': TEXT, 'preservation_analysis': TEXT}, ['edits', 'functional_basis', 'preservation_analysis']),
     function('compile', 'Run the normal compiler on the candidate extensions. Large DSL outputs are accessible through read_generated.'),
     function('read_generated', 'Read a bounded line and column window from DSL produced during this session.',
              {'attempt': {'type': 'integer', 'minimum': 1},
@@ -91,10 +104,12 @@ class AgentHost:
         self.source_diagnosed = False
         self.source_ast = None
         self.source_ast_rules = None
+        self.cuda_headers = CudaHeaders(request)
         self.tool_calls = 0
         self.seen_idle = set()
         self.failed_states = set()
         self.warned_states = set()
+        self.reviewed_stop = None
         self.candidate = self.work / 'candidate'
         self.original = snapshot_extensions(self.extensions, self.candidate)
         self.protected = {path: fingerprint(path) for path in protected}
@@ -122,8 +137,8 @@ class AgentHost:
     def read_source_ast(self, definition, offset):
         from .source_ast import describe_ast
 
-        rules_file = self.candidate / RULES_FILE
-        rules = rules_file.read_bytes() if rules_file.exists() else b''
+        paths = [self.candidate / name for name in FRONTEND_RULES]
+        rules = tuple(path.read_bytes() if path.exists() else None for path in paths)
         if self.source_ast is None or rules != self.source_ast_rules:
             result = compiler_worker({**self.request, 'action': 'source_ast',
                                       'extension_root': str(self.candidate)})
@@ -218,28 +233,34 @@ class AgentHost:
                              available_components=components).record()
         return {'ok': True, 'content': target.read_text()}
 
+    def editable_extension(self, name):
+        relative = Path(name)
+        require(len(relative.parts) == 1 and relative.name not in {'__init__.py', '.', '..'}
+                and (relative.suffix == '.py' or relative.name == 'pipeline.json' or relative.name in FRONTEND_RULES),
+                'only direct extension Python files and supported extension declarations are writable',
+                'boundary_required')
+        path = self.candidate / relative
+        require(not path.is_symlink(), 'extension symlink forbidden', 'boundary_required')
+        return path
+
     def propose_changes(self, files, functional_basis, preservation_analysis):
         require(self.needs_repair, "normal compilation needs no Agent modification", "boundary_required")
         require(functional_basis.strip() and preservation_analysis.strip(), 'generality and preservation explanations required', 'boundary_required')
         require(files, 'empty changes do not add a capability', 'boundary_required')
         staged = {}
         for item in files:
-            relative = Path(item['path'])
-            require(len(relative.parts) == 1 and relative.name not in {'__init__.py', '.', '..'}
-                    and (relative.suffix == '.py' or relative.name in {'pipeline.json', RULES_FILE}),
-                    'only direct extension Python files and supported extension declarations are writable',
-                    'boundary_required')
+            path = self.editable_extension(item['path'])
             content = item['content']
             require(len(content) <= 200_000, 'component too large', 'boundary_required')
-            if relative.suffix == '.py':
-                IdentityDispatch(relative.name).visit(ast.parse(content))
-            elif relative.name == RULES_FILE:
-                parse_overloads(content)
+            if path.suffix == '.py':
+                IdentityDispatch(path.name).visit(ast.parse(content))
+            elif path.name in FRONTEND_RULES:
+                FRONTEND_RULES[path.name](content)
             else:
                 data = json.loads(content)
                 require(isinstance(data, list) and data and all(isinstance(x, str) for x in data),
                         'invalid pipeline list', 'extension_invalid')
-            staged[relative.name] = content
+            staged[path.name] = content
         before = fingerprint(self.candidate)
         for name, content in staged.items():
             (self.candidate / name).write_text(content)
@@ -249,6 +270,19 @@ class AgentHost:
                              'changed': before != after})
         return {'ok': True, 'changed': before != after, 'compiler_sha256': after}
 
+    def edit_extensions(self, edits, functional_basis, preservation_analysis):
+        staged = {}
+        for edit in edits:
+            path = self.editable_extension(edit['path'])
+            require(path.is_file(), 'edit requires an existing candidate file', 'extension_invalid', file=path.name)
+            content = staged[path.name] if path.name in staged else path.read_text()
+            old = edit['old_text']
+            require(old and content.count(old) == 1, 'edit text must identify one occurrence',
+                    'extension_invalid', file=path.name)
+            staged[path.name] = content.replace(old, edit['new_text'], 1)
+        return self.propose_changes([{'path': name, 'content': content} for name, content in staged.items()],
+                                    functional_basis, preservation_analysis)
+
     def dispatch(self, name, args):
         if name == 'task_context':
             return {'ok': True, **self.context()}
@@ -256,12 +290,17 @@ class AgentHost:
             return compiler_worker({'action': 'inspect', 'extension_root': str(self.candidate)})
         if name == 'cuda_ast':
             return self.read_source_ast(**args)
+        if name == 'list_cuda_headers':
+            return self.cuda_headers.list(self.candidate, **args)
+        if name == 'read_cuda_header':
+            return self.cuda_headers.read(**args)
         if name == 'read_file':
             return self.read_file(**args)
         if name == 'read_generated':
             return self.read_generated(**args)
-        if name == 'propose_changes':
-            proposed = self.propose_changes(**args)
+        if name in {'propose_changes', 'edit_extensions'}:
+            apply = self.propose_changes if name == 'propose_changes' else self.edit_extensions
+            proposed = apply(**args)
             if proposed['changed']:
                 return {**proposed, **self.validate(), 'validation_triggered': True}
             return proposed
@@ -277,9 +316,20 @@ class AgentHost:
         if name == 'stop':
             require(args['kind'] in STOP_KINDS and args['evidence'].strip() and args['next_requirement'].strip(),
                     'stop requires concrete evidence and next requirement', 'boundary_required')
+            latest = self.last_failure or self.failure
+            if args['kind'] == 'no_progress' and latest.get('kind') in REPAIR_KINDS:
+                state = (semantic_state(self.candidate), failure_diagnostic(latest))
+                if state != self.reviewed_stop:
+                    self.reviewed_stop = state
+                    return LiftError('extension_invalid',
+                                     'Review the reported next requirement in the current session. If it is a '
+                                     'compiler change you can test, implement a coherent portion and use the resulting '
+                                     'diagnostic to continue. Otherwise identify the missing evidence that prevents a '
+                                     'distinct attempt and report no_progress again.',
+                                     diagnostic_code='review_agent_stop', last_failure=latest,
+                                     next_requirement=args['next_requirement']).record()
             self.stopped = {'ok': False, **args}
-            if args['kind'] == 'no_progress':
-                self.stopped.update(self.no_progress_diagnostics('agent_reported'))
+            self.stopped.update(self.stop_diagnostics('agent_reported'))
             return self.stopped
         raise LiftError('boundary_required', 'unknown tool requested')
 
@@ -291,7 +341,7 @@ class AgentHost:
                 'cuda_source': Path(self.request['source']).read_text(),
                 'needs_repair': self.needs_repair, 'observations': self.observations}
 
-    def no_progress_diagnostics(self, trigger):
+    def stop_diagnostics(self, trigger):
         diagnostics = {'stop_trigger': trigger}
         failure = self.last_failure or self.failure
         if failure:
@@ -304,7 +354,7 @@ class AgentHost:
             self.stopped = {'ok': False, 'kind': 'no_progress',
                             'evidence': 'unchanged compiler and repeated response without an actionable tool call',
                             'next_requirement': 'a distinct evidence-based compiler modification plan',
-                            **self.no_progress_diagnostics('repeated_idle')}
+                            **self.stop_diagnostics('repeated_idle')}
         self.seen_idle.add(state)
         return LiftError('extension_invalid',
                          'Use the registered tools for an evidence-based next step or stop with concrete evidence.').record()
@@ -327,7 +377,8 @@ class AgentHost:
         if errors:
             return LiftError('extension_invalid', errors[0].message[:1000]).record()
         if (self.accepted is not None or self.stopped is not None) and name not in {
-                'task_context', 'inspect', 'read_file', 'cuda_ast', 'read_generated'}:
+                'task_context', 'inspect', 'read_file', 'cuda_ast', 'read_generated',
+                'list_cuda_headers', 'read_cuda_header'}:
             return self.accepted or self.stopped
         self.check_protected()
         self.tool_calls += 1
@@ -339,16 +390,19 @@ class AgentHost:
             result = exc.record()
         except (ValueError, TypeError, KeyError, SyntaxError) as exc:
             result = LiftError('extension_invalid', str(exc)[:1000]).record()
-        if name in {'compile', 'validate', 'propose_changes'} and not result.get('ok') and result.get('kind') in REPAIR_KINDS:
+        if (name in {'compile', 'validate', 'propose_changes', 'edit_extensions'}
+                and not result.get('ok') and result.get('kind') in REPAIR_KINDS):
             self.last_failure = failure_diagnostic(result)
-            identity = (result.get('kind'), result.get('stage'), result.get('diagnostic_code') or result.get('message'))
+            details = {key: value for key, value in self.last_failure.get('details', {}).items()
+                       if key not in {'input_structure', 'diagnostic', 'compatibility_diagnostic'}}
+            identity = {**self.last_failure, 'details': details}
             signature = (semantic_state(self.candidate), json.dumps(identity, sort_keys=True))
             if signature in self.failed_states:
                 if signature in self.warned_states:
                     self.stopped = {'ok': False, 'kind': 'no_progress',
                                     'evidence': 'identical compiler state and failure repeated after explicit no-progress feedback',
                                     'next_requirement': 'a distinct evidence-based compiler modification',
-                                    **self.no_progress_diagnostics('repeated_failure')}
+                                    **self.stop_diagnostics('repeated_failure')}
                 else:
                     result['next_step_required'] = 'Identical failure with unchanged code. Modify with new evidence or report no_progress.'
                     self.warned_states.add(signature)

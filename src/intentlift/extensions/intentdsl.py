@@ -1,6 +1,6 @@
 """Emit author-language source from the checked logical member representation."""
 import ast
-from intentlift.core.dsl_output import parallel_headers
+from ._dsl_emit import parallel_headers
 from intentlift.core.errors import require
 
 

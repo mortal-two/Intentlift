@@ -8,12 +8,8 @@ from .errors import LiftError, require
 
 RULES_FILE = "frontend_compat.json"
 INTRINSIC = r"__[A-Za-z][A-Za-z0-9_]*"
-TYPES = {
-    "void", "bool", "char", "signed char", "unsigned char", "short", "unsigned short",
-    "int", "unsigned int", "long", "unsigned long", "long long", "unsigned long long",
-    "float", "double", "__half", "__half2", "__nv_bfloat16", "__nv_bfloat162",
-    "float2", "float4", "double2", "int2", "int4", "uint2", "uint4",
-}
+BUILTIN_TYPE = re.compile(r"(?:(?:un)?signed )?(?:char|short|int|long(?: long)?)|long double")
+NAMED_TYPE = re.compile(r"(?:::)?[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*")
 LOCATION = re.compile(r"^(.+):(\d+):(\d+): (fatal error|error|note): (.*)$")
 OVERLOAD = re.compile(rf"no matching function for call to '({INTRINSIC})'")
 ARGUMENT = re.compile(r"no known conversion from '([^']+)' to '[^']+' for (\d+)(?:st|nd|rd|th) argument")
@@ -30,7 +26,9 @@ def canonical_type(value):
     while words and words[0] in {"const", "volatile"}:
         qualifiers.append(words.pop(0))
     base = " ".join(words)
-    if base not in TYPES or (qualifiers and not pointer) or len(set(qualifiers)) != len(qualifiers):
+    if not (BUILTIN_TYPE.fullmatch(base) or NAMED_TYPE.fullmatch(base)):
+        return None
+    if qualifiers and not pointer or len(set(qualifiers)) != len(qualifiers):
         return None
     return " ".join([*sorted(qualifiers), base, *(["*"] if pointer else [])])
 

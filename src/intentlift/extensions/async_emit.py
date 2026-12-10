@@ -2,7 +2,7 @@
 import math
 from . import static_memory as fallback
 from .simt_members import need
-from intentlift.core.dsl_output import parallel_headers,select_ranges
+from ._dsl_emit import parallel_headers, select_ranges
 
 def index(v):return str(v) if v>=0 else f'(0 - {abs(v)})'
 

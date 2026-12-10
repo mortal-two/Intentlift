@@ -30,6 +30,7 @@ class OrderedKernel:
         self.lines = []
         self.indent = 1
         self.serial_depth = 0
+        self.sequential_owner_rank = None
         self.counter = 0
 
     def op(self, node, name):
@@ -131,7 +132,8 @@ class OrderedKernel:
         indices = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
         require(len(indices) == len(view['shape']), 'ordered access rank mismatch', 'generated_program_invalid')
         names = [index.id if isinstance(index, ast.Name) else None for index in indices]
-        if store:
+        independent = len(self.coordinates) != self.sequential_owner_rank
+        if store and independent:
             require(not self.serial_depth and names == self.coordinates and name not in self.written,
                     'output must be written once at the complete parallel coordinate', 'generated_program_invalid')
         offset = '0'
@@ -143,7 +145,7 @@ class OrderedKernel:
                                 view=name, index=ast.unparse(index)[:160], extent=extent,
                                 line=index.lineno, column=index.col_offset + 1)
             code, (lo, hi) = checked
-            require(0 <= lo <= hi < extent and (not store or (lo == 0 and hi + 1 == extent)),
+            require(0 <= lo <= hi < extent and (not store or not independent or (lo == 0 and hi + 1 == extent)),
                     'ordered member coordinate is outside the view extent', 'generated_program_invalid')
             offset = f'(({offset}) * {extent} + {code})'
         return f"p{view['position']}[{offset}]", view['dtype']
@@ -195,7 +197,7 @@ class OrderedKernel:
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in COMPARE:
             left, ltype = self.expression(node.left)
             right, rtype = self.expression(node.comparators[0])
-            require(ltype == rtype and ltype in {'f32', 'i32', 'index'}, 'comparison type mismatch', 'generated_program_invalid')
+            require(ltype == rtype and ltype in {'f32', 'i32', 'i64', 'index'}, 'comparison type mismatch', 'generated_program_invalid')
             return f'({left} {COMPARE[type(node.ops[0])]} {right})', 'bool'
         if isinstance(node, ast.IfExp):
             cond, ctype = self.expression(node.test)
@@ -218,6 +220,9 @@ class OrderedKernel:
                             line=node.lineno, column=node.col_offset + 1)
         if isinstance(node.func, ast.Attribute) and self.op(node.func, node.func.attr):
             name = node.func.attr
+            if name == 'i64':
+                raise LiftError('generated_program_invalid', 'I.i64 is a dtype; use I.cast(index_value, I.i64)',
+                                diagnostic_code='ordered_i64_constructor', **call_location(node))
             require(name not in {'f16', 'bf16'},
                     f'I.{name} is a dtype; use I.cast(value, I.{name})',
                     'generated_program_invalid')
@@ -248,6 +253,8 @@ class OrderedKernel:
                     return f'{conversion}({code})', target
             if self.op(node.args[1], 'i32') and source in {'index', 'i8', 'u8'}:
                 return f'static_cast<int>({code})', 'i32'
+            if self.op(node.args[1], 'i64') and source == 'index':
+                return f'static_cast<int64_t>({code})', 'i64'
             if self.op(node.args[1], 'i32') and source == 'f32':
                 return f'__float2int_rz({code})', 'i32'
             raise LiftError('bench_unsupported', 'unsupported ordered cast', **call_location(node))
@@ -372,7 +379,8 @@ class OrderedKernel:
                 checked = self.index(bound)
                 require(checked is not None, 'ordered loop needs a bounded integer extent', 'bench_unsupported')
                 code, (minimum, maximum) = checked
-                require(0 <= minimum <= maximum <= 1024 and self.serial_depth < 4,
+                limit = (1 << 31) - 1 if len(self.coordinates) == self.sequential_owner_rank else 1024
+                require(0 <= minimum <= maximum <= limit and self.serial_depth < 4,
                         'ordered loop bound is outside the supported range', 'bench_unsupported')
                 if maximum == 0:
                     continue
@@ -429,6 +437,8 @@ class OrderedKernel:
         size = math.prod(extents)
         require(0 < len(extents) <= 4 and 0 < size < (1 << 30),
                 'unsupported ordered execution domain', 'bench_unsupported')
+        if size == 1:
+            self.sequential_owner_rank = len(extents)
         if not cpu:
             self.emit('int linear = blockIdx.x * blockDim.x + threadIdx.x;')
             self.emit(f'if (linear >= {size}) return;')

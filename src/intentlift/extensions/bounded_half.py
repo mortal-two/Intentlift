@@ -285,7 +285,7 @@ def capture(parsed, context, registry):
 def emit(program, context, registry):
     e = program['expression']
     if e['op'] != 'bounded_half': return segmented_dot_pipeline.emit(program, context, registry)
-    from intentlift.core.dsl_output import parallel_headers, select_ranges
+    from ._dsl_emit import parallel_headers, select_ranges
     shape = program['shape']; coords = ('i',) if len(shape) == 1 else ('row', 'col')
     linear = coords[0] if len(shape) == 1 else f'({coords[0]} * {shape[1]} + {coords[1]})'
     def render(x):

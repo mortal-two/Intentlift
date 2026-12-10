@@ -4,12 +4,6 @@ from pathlib import Path
 import re
 
 
-FUNCTION_KINDS = {"FunctionDecl", "CXXMethodDecl"}
-RECORD_KINDS = {"RecordDecl", "CXXRecordDecl"}
-DECLARATION_KINDS = FUNCTION_KINDS | RECORD_KINDS | {"VarDecl"}
-KINDS = {f'"kind": "{kind}",'.encode() for kind in DECLARATION_KINDS}
-
-
 def walk(root):
     pending = [root]
     while pending:
@@ -18,20 +12,26 @@ def walk(root):
         pending.extend(node.get("inner", []))
 
 
-def function_references(root):
+def function_references(root, kinds):
     for node in walk(root):
         ref = node.get("referencedDecl", {})
-        if ref.get("kind") in FUNCTION_KINDS:
+        if ref.get("kind") in kinds:
             yield ref
 
 
-def referenced_ids(root):
+def member_references(root, rules):
     for node in walk(root):
-        if node.get("kind") == "MemberExpr" and isinstance(node.get("referencedMemberDecl"), str):
-            yield node["referencedMemberDecl"]
-        ref = node.get("referencedDecl", {})
-        if ref.get("kind") in FUNCTION_KINDS and "id" in ref:
-            yield ref["id"]
+        for rule in rules:
+            if node.get("kind") != rule["node_kind"] or not node.get("name", "").startswith(rule.get("name_prefix", "")):
+                continue
+            identity = node.get(rule["field"])
+            if isinstance(identity, str) and re.fullmatch(r"0x[0-9a-fA-F]+", identity):
+                yield identity
+
+
+def referenced_ids(root, rules):
+    yield from (ref["id"] for ref in function_references(root, rules["function_kinds"]) if "id" in ref)
+    yield from member_references(root, rules["member_references"])
 
 
 def variable_references(root):
@@ -41,9 +41,12 @@ def variable_references(root):
             yield ref
 
 
-def may_reference_source_definition(function, source, entry):
+def may_reference_source_definition(function, source, entry, rules):
     """Avoid a full SDK dump when the entry refers only to its own locals and library declarations."""
-    names = {ref.get("name") for ref in function_references(function)}
+    scan_members = [rule for rule in rules["member_references"] if rule["scan"]]
+    if scan_members and next(member_references(function, scan_members), None) is not None:
+        return True
+    names = {ref.get("name") for ref in function_references(function, rules["function_kinds"])}
     if any(
         re.search(rb"\b" + re.escape(name.encode()) + rb"\s*\([^;{}]*\)\s*"
                   rb"(?:const\s*|noexcept\s*)*\{", source)
@@ -56,16 +59,18 @@ def may_reference_source_definition(function, source, entry):
                for ref in variable_references(function))
 
 
-def source_declarations(lines, path, source):
+def source_declarations(lines, path, source, rules):
     """Stream only full declarations physically located in the primary input.
 
     Clang's unfiltered JSON contains the entire CUDA SDK. Its object
     indentation lets us discard external declarations before decoding their
     subtrees. All retained declaration IDs come from this same invocation.
     """
+    declaration_kinds = {*rules["function_kinds"], *rules["record_kinds"], "VarDecl"}
+    kind_lines = {f'"kind": "{kind}",'.encode() for kind in declaration_kinds}
     previous = b""
     for line in lines:
-        if line.strip() not in KINDS or not previous.lstrip().startswith(b'"id": '):
+        if line.strip() not in kind_lines or not previous.lstrip().startswith(b'"id": '):
             previous = line
             continue
         identity, kind = previous, line
@@ -96,12 +101,13 @@ def source_declarations(lines, path, source):
             fields.append(part)
         node = json.loads(b"{\n" + b"".join(fields) + b"}")
         name = node.get("name")
-        if name and source[offset:offset + length] == name.encode():
+        # A compound declaration name can start with a single source token.
+        if name and source[offset:offset + length] == name.split(maxsplit=1)[0].encode():
             yield node
         previous = b""
 
 
-def select_program(declarations, entry):
+def select_program(declarations, entry, rules):
     definitions = {}
     aliases = {}
     records = []
@@ -114,11 +120,11 @@ def select_program(declarations, entry):
             if node.get("inner") and (node.get("constexpr") or dtype.startswith("const ") and " *" not in dtype):
                 constant_defs[node["id"]] = node
             continue
-        if kind in RECORD_KINDS:
+        if kind in rules["record_kinds"]:
             if node.get("completeDefinition"):
                 records.append(node)
             # Retained record declarations can contain inline device methods.
-            nested = (item for item in walk(node) if item.get("kind") in FUNCTION_KINDS)
+            nested = (item for item in walk(node) if item.get("kind") in rules["function_kinds"])
         else:
             nested = (node,)
         for function in nested:
@@ -144,7 +150,7 @@ def select_program(declarations, entry):
     pending = [function]
     seen = {function["id"]}
     while pending:
-        for identity in referenced_ids(pending.pop()):
+        for identity in referenced_ids(pending.pop(), rules):
             definition = definitions.get(identity) or by_origin.get(root_id(identity))
             if definition is None or definition is function or identity in helpers:
                 continue

@@ -2,18 +2,32 @@
 import hashlib
 import json
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory, TemporaryFile
 from .cuda_declarations import may_reference_source_definition, select_program, source_declarations
 from .errors import LiftError, require
 from .frontend_compat import RULES_FILE, declarations_header, matching_overloads, missing_overloads
+from .frontend_rules import load_ast_rules
 
 
-def normalize(node, source, path, entry):
+def source_bytes(location, source, path):
+    begin, end = location.get("begin", {}), location.get("end", {})
+    if any("expansionLoc" in endpoint or "includedFrom" in endpoint
+           or ("file" in endpoint and Path(endpoint["file"]).resolve() != path)
+           for endpoint in (begin, end)):
+        return None
+    if "offset" not in begin or "offset" not in end or "tokLen" not in end:
+        return None
+    lo, hi = begin["offset"], end["offset"] + end["tokLen"]
+    return source[lo:hi] if 0 <= lo < hi <= len(source) else None
+
+
+def normalize(node, source, path, entry, function_kinds, source_text_kinds):
     """Keep semantic AST data and the explicit token spelling of resolved callees."""
     if isinstance(node, list):
         for item in node:
-            normalize(item, source, path, entry)
+            normalize(item, source, path, entry, function_kinds, source_text_kinds)
         return
     if not isinstance(node, dict):
         return
@@ -21,23 +35,25 @@ def normalize(node, source, path, entry):
     location = node.pop("range", {})
     node.pop("loc", None)
     node.pop("mangledName", None)
+    if node.get("kind") in source_text_kinds:
+        spelling = source_bytes(location, source, path)
+        if spelling is not None:
+            node["source_text"] = spelling.decode("latin-1")
     if node.get("kind") == "FunctionDecl" and node.get("name") == entry:
         del node["name"]
     reference = node.get("referencedDecl", {})
     if (node.get("kind") == "DeclRefExpr"
-            and reference.get("kind") in {"FunctionDecl", "CXXMethodDecl"}
+            and reference.get("kind") in function_kinds
             and not (reference.get("kind") == "FunctionDecl" and reference.get("name") == entry)):
         begin, end = location.get("begin", {}), location.get("end", {})
         if any("expansionLoc" in endpoint for endpoint in (begin, end)):
             node["macro_expanded"] = True
-        elif ("offset" in begin and "offset" in end and "tokLen" in end
-              and all("includedFrom" not in p and ("file" not in p or Path(p["file"]).resolve() == path)
-                      for p in (begin, end))):
-            lo, hi = begin["offset"], end["offset"] + end["tokLen"]
-            if 0 <= lo < hi <= len(source):
-                node["spelling"] = b"".join(source[lo:hi].split()).decode("latin-1")
+        else:
+            spelling = source_bytes(location, source, path)
+            if spelling is not None:
+                node["spelling"] = b"".join(spelling.split()).decode("latin-1")
     for value in node.values():
-        normalize(value, source, path, entry)
+        normalize(value, source, path, entry, function_kinds, source_text_kinds)
 
 
 def cubin_command(nvcc, arch, contract, image):
@@ -89,7 +105,7 @@ def retry_intrinsic_overloads(request, path, command, failed, overloads):
         return compatible, active
 
 
-def parse_source_program(command, path, source, entry, active_overloads):
+def parse_source_program(command, path, source, entry, active_overloads, ast_rules):
     with TemporaryDirectory(prefix="cuda-declarations-") as directory, TemporaryFile() as errors:
         options = command[:-3]
         if active_overloads:
@@ -97,7 +113,8 @@ def parse_source_program(command, path, source, entry, active_overloads):
             header.write_text(declarations_header(active_overloads))
             options = [*options, "-include", str(header)]
         with subprocess.Popen([*options, str(path)], stdout=subprocess.PIPE, stderr=errors) as clang:
-            program = select_program(source_declarations(iter(clang.stdout), path, source), entry)
+            declarations = source_declarations(iter(clang.stdout), path, source, ast_rules)
+            program = select_program(declarations, entry, ast_rules)
             status = clang.wait()
         errors.seek(0)
         if status:
@@ -106,11 +123,7 @@ def parse_source_program(command, path, source, entry, active_overloads):
         return program
 
 
-def parse(request, overloads=()):
-    path = Path(request["source"]).resolve()
-    source = path.read_bytes()
-    require(hashlib.sha256(source).hexdigest() == request["source_sha256"],
-            "source changed since Bench described it", "input_invalid")
+def cuda_options(request):
     command = [request["clang"], "-x", "cuda", "--cuda-path=" + request["cuda_path"],
                "--cuda-gpu-arch=" + request["arch"], "--cuda-device-only", "-nocudalib",
                "-Wno-unknown-cuda-version", "-Wno-deprecated-literal-operator", "-std=c++17"]
@@ -118,17 +131,43 @@ def parse(request, overloads=()):
         command += ["-I", directory]
     for header in request.get("force_includes", []):
         command += ["-include", header]
+    return command
+
+
+def cuda_dependencies(request):
+    """Get the preprocessor's active dependencies for the selected input."""
+    path = Path(request["source"]).resolve()
+    require(hashlib.sha256(path.read_bytes()).hexdigest() == request["source_sha256"],
+            "source changed since the input contract was loaded", "input_invalid")
+    result = subprocess.run([*cuda_options(request), "-M", "-MT", "intentlift", str(path)],
+                            capture_output=True, text=True)
+    require(result.returncode == 0 and result.stdout.startswith("intentlift:"),
+            "Clang could not collect dependencies for the current CUDA input", "extension_invalid",
+            diagnostic_code="cuda_dependency_discovery_failed", diagnostic=result.stderr[-2000:])
+    dependencies = result.stdout.removeprefix("intentlift:").replace("\\\n", " ")
+    names = re.findall(r"(?:\\.|[^\\\s])+", dependencies)
+    return [re.sub(r"\\(.)", r"\1", name).replace("$$", "$") for name in names]
+
+
+def parse(request, overloads=(), ast_rules=None):
+    if ast_rules is None:
+        ast_rules = load_ast_rules(Path(__file__).resolve().parents[1] / "extensions")
+    path = Path(request["source"]).resolve()
+    source = path.read_bytes()
+    require(hashlib.sha256(source).hexdigest() == request["source_sha256"],
+            "source changed since Bench described it", "input_invalid")
+    command = cuda_options(request)
     command += ["-fsyntax-only", "-Xclang", "-ast-dump=json", "-Xclang",
                 "-ast-dump-filter=" + request["entry"], str(path)]
     active_overloads = ()
     result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode:
         errors = [line for line in result.stderr.splitlines() if "error:" in line]
-        if errors and all("[-Waddress-of-temporary]" in line for line in errors):
-            # Some nvcc snapshots use a temporary vector's address within its
-            # full expression. Only retry this diagnostic; capture still checks
-            # the resulting AST, and Bench independently compiles the source.
-            command = [*command[:-3], "-Wno-address-of-temporary", *command[-3:]]
+        warnings = [name for name in ast_rules["retry_warnings"] if any(line.endswith(f"[-W{name}]") for line in errors)]
+        if warnings and all(any(line.endswith(f"[-W{name}]") for name in warnings) for line in errors):
+            # Retry only warning diagnostics identified by Clang. The original
+            # source and the resulting AST still go through independent checks.
+            command = [*command[:-3], *(f"-Wno-{name}" for name in warnings), *command[-3:]]
             result = subprocess.run(command, capture_output=True, text=True)
     if result.returncode < 0:
         raise LiftError("environment_failure", "Clang terminated during CUDA parsing",
@@ -149,112 +188,21 @@ def parse(request, overloads=()):
     require(len(definitions) == 1, "expected exactly one selected CUDA definition", "input_invalid")
     function = definitions[0]
     helpers, records, constants = {}, [], {}
-    if may_reference_source_definition(function, source, request["entry"]):
-        program = parse_source_program(command, path, source, request["entry"], active_overloads)
+    if may_reference_source_definition(function, source, request["entry"], ast_rules):
+        program = parse_source_program(command, path, source, request["entry"], active_overloads, ast_rules)
         if program is not None:
             function, helpers, records, constants = program
     require(hashlib.sha256(path.read_bytes()).hexdigest() == request["source_sha256"],
             "source changed while Clang parsed it", "input_invalid")
-    normalize(function, source, path, request["entry"])
-    normalize(helpers, source, path, request["entry"])
-    normalize(records, source, path, request["entry"])
-    normalize(constants, source, path, request["entry"])
+    function_kinds = set(ast_rules["function_kinds"])
+    source_text_kinds = set(ast_rules["source_text_kinds"])
+    for node in (function, helpers, records, constants):
+        normalize(node, source, path, request["entry"], function_kinds, source_text_kinds)
     contract = {key: request[key] for key in ("grid", "block", "shared_mem")}
     contract["parameters"] = [
-        {key: parameter[key] for key in ("position", "name", "dtype", "shape", "mode", "kind")}
+        {key: parameter[key] for key in ("position", "name", "dtype", "shape", "mode", "kind", "input_range")
+         if key in parameter}
         for parameter in request["parameters"]
     ]
     return {"function": function, "device_functions": helpers, "records": records,
             "constants": constants, "contract": contract}
-
-
-def describe_structure(program):
-    """Bounded evidence from this parse for diagnosing a failed capture."""
-    function = program["function"]
-    children = function.get("inner", [])
-    body = next((node for node in children if node.get("kind") == "CompoundStmt"), {})
-    statements = body.get("inner", [])
-    parameters = [node for node in children if node.get("kind") == "ParmVarDecl"]
-    calls = []
-    control_flow = []
-    call_kinds = {"CallExpr", "CXXOperatorCallExpr", "CXXMemberCallExpr", "CXXConstructExpr"}
-    control_kinds = {"ForStmt", "WhileStmt", "DoStmt", "CXXForRangeStmt", "IfStmt", "SwitchStmt"}
-
-    def describe_value(node):
-        value = {"node_kind": node.get("kind"), "type": node.get("type", {}).get("qualType")}
-        if "castKind" in node:
-            value["cast_kind"] = node["castKind"]
-        return value
-
-    def peel_value(node):
-        while node.get("kind") in {"ImplicitCastExpr", "ParenExpr"} and len(node.get("inner", [])) == 1:
-            node = node["inner"][0]
-        return node
-
-    for position, statement in enumerate(statements[:24]):
-        pending = [statement]
-        while pending and (len(calls) < 32 or len(control_flow) < 12):
-            node = pending.pop()
-            operands = node.get("inner", [])
-            pending.extend(reversed(operands))
-            kind = node.get("kind")
-            if kind in control_kinds and len(control_flow) < 12:
-                control_flow.append({
-                    "statement": position + 1,
-                    "node_kind": kind,
-                    "children": [
-                        {"node_kind": child.get("kind"),
-                         "statement_kinds": [item.get("kind") for item in child.get("inner", [])[:24]]}
-                        if child.get("kind") == "CompoundStmt" else describe_value(child)
-                        for child in operands[:12]
-                    ],
-                })
-            if kind not in call_kinds or len(calls) == 32:
-                continue
-            record = {"statement": position + 1, **describe_value(node)}
-            if kind == "CXXConstructExpr":
-                record["constructor"] = node.get("ctorType", {}).get("qualType")
-            elif operands:
-                reference, *operands = operands
-                reference = peel_value(reference)
-                declaration = reference.get("referencedDecl", {})
-                record["callee"] = declaration.get("name", reference.get("name"))
-                record["signature"] = (declaration or reference).get("type", {}).get("qualType")
-                if declaration.get("id") in program.get("device_functions", {}):
-                    record["definition_available"] = True
-                if reference.get("kind") == "MemberExpr" and reference.get("inner"):
-                    receiver = peel_value(reference["inner"][0])
-                    record["receiver"] = describe_value(receiver)
-                    if "referencedDecl" in receiver:
-                        record["receiver"]["name"] = receiver["referencedDecl"].get("name")
-                if "spelling" in reference:
-                    record["source_spelling"] = reference["spelling"][:160]
-            record["arguments"] = [describe_value(operand) for operand in operands[:6]]
-            calls.append(record)
-
-    return {
-        "parameters": [
-            {"name": node.get("name"), "type": node.get("type", {}).get("qualType"),
-             "canonical_type": node.get("type", {}).get("desugaredQualType")}
-            for node in parameters[:24]
-        ],
-        "statement_count": len(statements),
-        "statement_kinds": [node.get("kind") for node in statements[:24]],
-        "control_flow": control_flow,
-        "calls": calls,
-        "device_functions": [
-            {"name": node["name"], "signature": node.get("type", {}).get("qualType")}
-            for node in list(program.get("device_functions", {}).values())[:16]
-        ],
-        "records": [
-            {"name": node["name"], "fields": [
-                {"name": field.get("name"), "type": field.get("type", {}).get("qualType")}
-                for field in node.get("inner", []) if field.get("kind") == "FieldDecl"
-            ][:16]}
-            for node in program.get("records", [])[:16]
-        ],
-        "constants": [
-            {"name": node["name"], "type": node.get("type", {}).get("qualType")}
-            for node in list(program.get("constants", {}).values())[:16]
-        ],
-    }

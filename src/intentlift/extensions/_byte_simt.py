@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from . import simt_members as S
 from . import async_emit
 from ._cuda_ast import children, walk, qual_type, callee, callee_declaration, source_spelling
-from intentlift.core.dsl_output import parallel_headers, select_ranges
+from ._dsl_emit import parallel_headers, select_ranges
 need = S.need
 ty = S.ty
 TYPES = {'float':(4,'float',1), 'half_t':(2,'half_t',1),

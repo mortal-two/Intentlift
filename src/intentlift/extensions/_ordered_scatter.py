@@ -8,7 +8,7 @@ import math
 from ._cuda_ast import children, qual_type, ordered_body, INDEX_COMPARE
 from ._ordered_gather import (INTEGER, Miss, bare, ref, integer, decl,
                               pointer_move, subscript, check)
-from intentlift.core.dsl_output import parallel_headers
+from ._dsl_emit import parallel_headers
 
 
 def capture(parsed, context, registry):

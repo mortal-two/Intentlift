@@ -1,5 +1,5 @@
 """Render the checked shared float DAG and its ordered column multiplexor."""
-from intentlift.core.dsl_output import parallel_headers
+from ._dsl_emit import parallel_headers
 
 
 def emit(program,context,registry):
