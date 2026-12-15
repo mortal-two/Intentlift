@@ -1,13 +1,14 @@
 """Compact, paginated views of Clang's resolved AST for the selected CUDA input."""
 from itertools import islice
 
+from ..core.cuda_diagnostics import source_roots
 from ..core.errors import LiftError
 
 
 PAGE_SIZE = 80
 
 
-def ast_nodes(root):
+def ast_nodes(root, locations):
     pending = [(0, root)]
     while pending:
         depth, node = pending.pop()
@@ -25,23 +26,26 @@ def ast_nodes(root):
             row['member'] = node['referencedMemberDecl']
         if 'referencedDecl' in node:
             row['reference'] = node['referencedDecl']
+        if node.get('id') in locations:
+            row['source_location'] = locations[node['id']]
         yield row
         pending.extend((depth + 1, child) for child in reversed(node.get('inner', [])))
 
 
-def describe_ast(program, definition, offset):
+def describe_ast(program, definition, offset, locations):
     helpers = program['device_functions']
-    nodes = [program['function'], *helpers.values(), *program['records'], *program['constants'].values()]
+    nodes = source_roots(program)
     if definition == -1:
         return {'ok': True, 'definitions': [
             {'index': index, 'kind': node['kind'], 'name': node.get('name'),
-             'type': node.get('type', {}).get('qualType'), 'id': node['id']}
+             'type': node.get('type', {}).get('qualType'), 'id': node['id'],
+             **({'source_location': locations[node['id']]} if node['id'] in locations else {})}
             for index, node in enumerate(nodes)
         ], 'helper_references': {ref: node['id'] for ref, node in helpers.items()}}
     if not 0 <= definition < len(nodes):
         return LiftError('extension_invalid', 'unknown CUDA AST definition index',
                          definition=definition).record()
-    page = list(islice(ast_nodes(nodes[definition]), offset, offset + PAGE_SIZE + 1))
+    page = list(islice(ast_nodes(nodes[definition], locations), offset, offset + PAGE_SIZE + 1))
     return {'ok': True, 'definition': definition, 'offset': offset, 'nodes': page[:PAGE_SIZE],
             'next_offset': offset + PAGE_SIZE if len(page) > PAGE_SIZE else None}
 

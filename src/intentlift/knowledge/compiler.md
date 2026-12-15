@@ -14,7 +14,7 @@
 | --- | --- |
 | 当前输入与失败 | 读取实际 CUDA 和失败信息。`task_context` 提供 `request`、`cuda_source`、`failure` 和本会话 `observations`。 |
 | 现有编译器 | `inspect` 查看候选管线和组件，`read_file` 读取相关实现。可读取范围包括当前 CUDA 源文件、编译器和知识库。 |
-| 解析证据 | `cuda_ast(definition=-1, offset=0)` 列出定义，`definition=0` 读取入口，按 `next_offset` 翻页。核对真实 AST、构造器、转换类型及声明绑定。候选前端规则变更后重新解析。 |
+| 解析证据 | `cuda_ast(definition=-1, offset=0)` 列出定义，`definition=0` 读取入口，按 `next_offset` 翻页。按名字、类型及源码位置与失败诊断对照。Clang ID 仅在产生它的解析中有效。候选前端规则变更后重新解析。 |
 | 当前依赖 | `list_cuda_headers` 列出 Clang 实际使用的头文件，`read_cuda_header` 读取声明与实现。空 `query` 顺序分页，非空 `query` 匹配文件名或源码行的子串。CUDA SDK 和 TileLang 调用按声明绑定、当前依赖和已核对的语义转换。 |
 | 逐元素、访存、转换、执行语法 | 读取 `knowledge/operators.md`。 |
 | 归约、扫描、归一化、注意力 | 读取 `knowledge/reductions.md`。 |
@@ -22,7 +22,7 @@
 
 ## 修改与复验
 
-1. 根据实际诊断定位缺失能力。`details.input_structure` 给出参数类型、循环及分支子节点、语句、直接调用、构造签名和实参。回退阶段的 ABI 报错可能早于所需表达式转换，用摘要核对前面的捕获入口是否适用。
+1. 从失败检查定位缺失能力。先读 `details.checks` 的扩展文件、函数及行号，再用 `details.compiler_route` 核对哪些组件退让、返回或报错。若错误引用 Clang 声明，用 `details.source_declarations` 核对同次解析中的名字、类型、位置及直接子节点。用 `details.input_structure` 补查参数、控制流和调用。
 2. 先核对参数个数、方向、类型和适用结构，再读取固定 ABI 槽位、循环子节点位置或执行转换专用的 AST 预处理。转换不适用时返回未匹配，原样交给已有阶段。包装的等价性在实际使用位置核对。
 3. 按 Clang AST 的声明绑定和完整算式，核对类型、操作、索引、控制流和 launch，确定转换的适用条件。只补可组合的通用能力。禁止按 Kernel 名称、路径、用例 ID、源码摘要、测试值或整段算子形态选择专用生成模板。已有组件无法覆盖组合时，可拆分循环域、地址映射和带类型表达式，通过同一份成员表示连接已有发射和回退机制。
 4. 用 `propose_changes` 按组提交文件。`content` 为完整文本时新增或替换文件，为 `null` 时删除现有扩展文件，并在同组更新需要调整的引用。用 `edit_extensions` 替换唯一匹配的文本，`new_text` 可为空以删除该段。路径相对于扩展目录。`functional_basis` 说明改动前后的能力及语义。`preservation_analysis` 说明正常管线的接入点、适用条件、读写检查位置、完整覆盖范围和无法证明时的回退。读写证明按 `knowledge/operators.md` 执行。
@@ -58,6 +58,7 @@
 
 - 沿用 `pipeline.json` 的正常连接。`cuda_ast` 保存选定函数定义，`pointwise` 保存参数、成员范围、目标和表达式，`intentdsl_source` 保存合法作者语言源码。
 - 新表示通过 `registry.representation(name, verifier)` 注册，新阶段通过 `registry.stage(name, consumes, produces, run)` 注册，二元运算可通过 `registry.binary_operator(cuda, intent, spelling)` 注册。转换核对类型和适用范围。
+- 已有分派入口可用 `registry.run_component(function, *args)` 记录实际调用。`return registry.decline(reason)` 保留未匹配的 `None` 返回值，`registry.note_route(reason)` 记录已有分支的转交原因。
 - 公开组件提供 `register(registry)`，仅供相对导入的辅助文件使用 `_` 开头的文件名。
 - 保留显式转换、浮点求值顺序、每次舍入和特殊值语义。使用原始 ABI 的 `I.In`、`I.Out`、`I.InOut`，禁用 fast math 并保留 IEEE 次正规数。
 - 用 `extensions/_dsl_emit.py` 的 `parallel_headers(view, coordinates)` 生成并行域，边界来自输出视图的 `.dim(axis)`。各输出在自己的域写回，支持逐行统计量与内层逐元素输出。标量执行器支持 `grouped=True` 的元组坐标。具体语法见 `knowledge/operators.md`。
@@ -70,7 +71,8 @@
 | --- | --- |
 | `kind`、`message` | 错误类别与说明。`require` 的 `kind` 用于错误分类，结构不匹配使用 `capability_missing`，候选实现错误使用 `extension_invalid`。 |
 | `stage`、`diagnostic_code` | 适用时提供阶段与稳定诊断标识。 |
-| `details.component`、`details.causes` | 注册组件及显式传递的回退失败。候选适用后，记录失败检查、预期值、实际类型、语句节点或地址映射证据。 |
+| `details.component`、`details.causes` | 注册组件及显式传递的回退失败。失败时提供实际类型、语句节点或地址等证据。若已有 Clang 绑定，可用 `declaration` 携带引用 ID，由宿主从当次解析补齐声明证据。 |
+| `compiler_route` | 实际观察到的阶段和组件调用。`not_applicable` 表示当前组件返回未匹配，`reason` 记录已有适用条件的结果。`returned` 表示函数返回了结果，包含中间预处理与最终转换。失败诊断将路线放入 `details`。 |
 | `node_kind`、`cast_kind` | 分别保存 Clang 节点类型和转换类型，同时给出相关直接操作数类型。 |
 | `last_failure` | 停止反馈中的最后一次编译或验证诊断，字段结构同上。 |
 

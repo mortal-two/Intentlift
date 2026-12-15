@@ -6,7 +6,8 @@ import json
 import os
 from pathlib import Path
 import threading
-from ..core.errors import LiftError, failure_diagnostic, require
+from ..core.cuda_diagnostics import stable_failure
+from ..core.errors import LiftError, failure_diagnostic, require, with_compiler_route
 from ..core.extension_tree import fingerprint, publish_extensions, snapshot_extensions
 from ..core.frontend_compat import RULES_FILE, parse_overloads
 from ..core.frontend_rules import AST_RULES_FILE, parse_ast_rules
@@ -109,6 +110,7 @@ class AgentHost:
         self.last_failure = None
         self.source_diagnosed = False
         self.source_ast = None
+        self.source_locations = {}
         self.source_ast_rules = None
         self.cuda_headers = CudaHeaders(request)
         self.tool_calls = 0
@@ -151,8 +153,9 @@ class AgentHost:
             if not result['ok']:
                 return result
             self.source_ast = result['parsed']
+            self.source_locations = result['source_locations']
             self.source_ast_rules = rules
-        return describe_ast(self.source_ast, definition, offset)
+        return describe_ast(self.source_ast, definition, offset, self.source_locations)
 
     def read_generated(self, attempt, line, column):
         path = self.work / f'generated_{attempt}.intent.py'
@@ -173,7 +176,8 @@ class AgentHost:
             return {**result, 'attempt': self.attempt}
         dsl_path = result['dsl_path']
         validated = result['compiler_sha256']
-        result = self.validator.validate(dsl_path, self.work / f'validation_{self.attempt}', generated=True)
+        result = with_compiler_route(
+            self.validator.validate(dsl_path, self.work / f'validation_{self.attempt}', generated=True), result)
         if not result.get('ok') and result.get('kind') in REPAIR_KINDS:
             self.needs_repair = True
         self.check_protected()
@@ -335,7 +339,7 @@ class AgentHost:
                     'stop requires concrete evidence and next requirement', 'boundary_required')
             latest = self.last_failure or self.failure
             if args['kind'] == 'no_progress' and latest.get('kind') in REPAIR_KINDS:
-                state = (semantic_state(self.candidate), failure_diagnostic(latest))
+                state = (semantic_state(self.candidate), stable_failure(failure_diagnostic(latest)))
                 if state != self.reviewed_stop:
                     self.reviewed_stop = state
                     return LiftError('extension_invalid',
@@ -411,9 +415,7 @@ class AgentHost:
         if (name in {'compile', 'validate', 'propose_changes', 'edit_extensions'}
                 and not result.get('ok') and result.get('kind') in REPAIR_KINDS):
             self.last_failure = failure_diagnostic(result)
-            details = {key: value for key, value in self.last_failure.get('details', {}).items()
-                       if key not in {'input_structure', 'diagnostic', 'compatibility_diagnostic'}}
-            identity = {**self.last_failure, 'details': details}
+            identity = stable_failure(self.last_failure)
             signature = (semantic_state(self.candidate), json.dumps(identity, sort_keys=True))
             if signature in self.failed_states:
                 if signature in self.warned_states:
@@ -437,8 +439,12 @@ class AgentHost:
         from .config import create_backend
         self.failure = failure
         self.needs_repair = True
-        backend = create_backend(self.backend, self.model)
-        statistics = backend.run(self, failure)
+        try:
+            backend = create_backend(self.backend, self.model)
+            statistics = backend.run(self, failure)
+        except LiftError as exc:
+            exc.details.setdefault('last_failure', self.last_failure or failure_diagnostic(failure))
+            raise
         require(self.accepted is not None or self.stopped is not None,
                 'Agent exited before validation or an evidenced stop', 'agent_protocol_failure')
         result = {**(self.accepted or self.stopped), 'agent_backend': self.backend,

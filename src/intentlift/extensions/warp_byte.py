@@ -140,13 +140,15 @@ class Interpreter(T.Interpreter):
         return super().statement(x,active)
 
 
-def capture_warp(parsed):
+def capture_warp(parsed, registry):
     c=parsed['contract']; abi=c['parameters']; fn=parsed['function']; ps=[z for z in children(fn) if z.get('kind')=='ParmVarDecl']
-    if not abi or len(ps)!=len(abi): return None
+    if not abi or len(ps)!=len(abi): return registry.decline('CUDA parameters and contract ABI do not match in count')
     for p,a in zip(ps,abi):
-        if a['dtype']!='bf16' or a['mode'] not in {'input','output'} or ty(p)!='bfloat16_t *' or a['name']!=p.get('name') or len(a['shape'])!=2 or any(type(n)is not int or n<=0 for n in a['shape']) or a['mode']=='output' and qual_type(p).startswith('const '): return None
+        if a['dtype']!='bf16' or a['mode'] not in {'input','output'} or ty(p)!='bfloat16_t *' or a['name']!=p.get('name') or len(a['shape'])!=2 or any(type(n)is not int or n<=0 for n in a['shape']) or a['mode']=='output' and qual_type(p).startswith('const '):
+            return registry.decline(f"Parameter {a['name']} does not match the rank-2 BF16 pointer ABI")
     body=next((z for z in children(fn) if z.get('kind')=='CompoundStmt'),None)
-    if body is None or not any(z.get('kind')=='CUDASharedAttr' for z in walk(body)): return None
+    if body is None or not any(z.get('kind')=='CUDASharedAttr' for z in walk(body)):
+        return registry.decline('No shared-memory declaration in the CUDA entry body')
     outs=[s for s,a in enumerate(abi) if a['mode']=='output']
     need(outs and len({tuple(abi[s]['shape']) for s in outs})==1,'warp output domains differ')
     need(all(type(n)is int and n>0 for n in c['grid']+c['block']) and c['block'][1:]==[1,1] and c['block'][0]<=1024 and math.prod(c['grid'])*c['block'][0]<=4096,'warp launch proof bound')
@@ -188,40 +190,42 @@ def capture_warp(parsed):
 def capture(parsed,context,registry):
     from .integer_members import capture_integer
     from . import bounded_half
-    result = bounded_half.capture_half(parsed, context, registry)
+    result = registry.run_component(bounded_half.capture_half, parsed, context, registry)
     if result is not None: return result
-    result=capture_integer(parsed)
+    result=registry.run_component(capture_integer, parsed, registry)
     if result is not None: return result
-    result=capture_warp(parsed)
+    result=registry.run_component(capture_warp, parsed, registry)
     if result is not None: return result
     # Static two-dimensional shared copies have a separate full-launch
     # provenance proof. Dispatch before the scalar-shared ABI checker, which
     # intentionally accepts a different parameter ordering and domain.
     from . import shared_transpose
-    result=shared_transpose.capture_tile(parsed,context,registry)
+    result=registry.run_component(shared_transpose.capture_tile, parsed, context, registry)
     if result is not None: return result
     from . import _shared_scalar
-    result=_shared_scalar.capture(parsed)
+    result=registry.run_component(_shared_scalar.capture, parsed, registry)
     if result is not None: return result
-    return T.capture(const_grid_locals.run(bf16_pointwise.capture(parsed,context,registry),context,registry),context,registry)
+    result = registry.run_component(bf16_pointwise.capture, parsed, context, registry)
+    result = registry.run_component(const_grid_locals.run, result, context, registry)
+    return registry.run_component(T.capture, result, context, registry)
 
 
 def emit(program,context,registry):
     e=program['expression']
     if e['op']=='bounded_half':
         from . import bounded_half
-        return bounded_half.emit(program, context, registry)
+        return registry.run_component(bounded_half.emit, program, context, registry)
     if e['op']=='read':
         from . import intentdsl
-        return intentdsl.emit(program,context,registry)
+        return registry.run_component(intentdsl.emit, program, context, registry)
     if e['op']=='block_scalar_ssa':
         from . import _shared_scalar
-        return _shared_scalar.emit(program)
+        return registry.run_component(_shared_scalar.emit, program)
     if e['op']=='integer_stream':
         from .integer_members import emit as emit_integer
-        return emit_integer(program,context,registry)
+        return registry.run_component(emit_integer, program, context, registry)
     if e['op']!='warp_byte_ssa':
-        return registry.stages['intentdsl.typed_byte_simt'].run(program, context, registry)
+        return registry.run_component(registry.stages['intentdsl.typed_byte_simt'].run, program, context, registry)
     abi=program['parameters']; nodes=e['nodes']; stores=e['stores']; out=program['store']
     anns=', '.join(f"arg{s}: I.{'In' if a['mode']=='input' else 'Out'}[I.{a['dtype']}, {tuple(a['shape'])}]" for s,a in enumerate(abi))
     lines=['import intentdsl as I','','@I.kernel(fast_math=False, denormal_fp_math="ieee")',f'def lifted({anns}):',*parallel_headers(f'arg{out}',('row','col'))]

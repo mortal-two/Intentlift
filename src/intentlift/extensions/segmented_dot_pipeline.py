@@ -9,19 +9,19 @@ def capture(parsed, context, registry):
     fn=parsed['function'];abi=parsed['contract']['parameters']
     if (len(abi)==2 and [a['mode'] for a in abi]==['input','output']
         and all(a['dtype']=='f32' for a in abi)):
-        tiled=_float_vector_tile.capture(parsed,context,registry)
+        tiled=registry.run_component(_float_vector_tile.capture, parsed, context, registry)
         if tiled is not None:return tiled
     if (len(abi)==2 and [a['mode'] for a in abi]==['inout','input']
         and all(a['dtype']=='f16' for a in abi)
         and any(n.get('kind')=='CStyleCastExpr' and n.get('castKind')=='BitCast'
                 and qual_type(n) in {'half2 *','__half2 *'} for n in walk(fn))):
-        packed=_packed_half_members.capture(parsed,context,registry)
+        packed=registry.run_component(_packed_half_members.capture, parsed, context, registry)
         if packed is not None:return packed
     body=next((x for x in children(fn) if x.get('kind')=='CompoundStmt'),None)
     ss=children(body) if body else []
     loop=children(ss[-1]) if ss and ss[-1].get('kind')=='ForStmt' else []
     if not (len(loop)==5 and loop[0].get('kind')!='DeclStmt'):
-        typed=_typed_grid_members.capture(parsed,context,registry)
+        typed=registry.run_component(_typed_grid_members.capture, parsed, context, registry)
         if typed is not None:return typed
     if len(abi)==3 and [p['mode'] for p in abi]==['output','input','input'] and all(p['dtype']=='f32' for p in abi):
         if len(ss)==3 and ss[2]['kind']=='ForStmt':
@@ -45,10 +45,10 @@ def capture(parsed, context, registry):
                     return v
                 return original(node,env)
             _segmented_shared_dot.integer_expr=checked_integer
-            try:result=_segmented_shared_dot.capture(candidate,context,registry)
+            try:result=registry.run_component(_segmented_shared_dot.capture, candidate, context, registry)
             finally:_segmented_shared_dot.integer_expr=original
             if result is not None:return result
-    return dot_reduction.capture(parsed,context,registry)
+    return registry.run_component(dot_reduction.capture, parsed, context, registry)
 
 def emit(program,context,registry):
     e=program['expression']

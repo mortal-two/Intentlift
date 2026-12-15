@@ -3,9 +3,10 @@ import importlib
 import json
 from pathlib import Path
 import sys
+from traceback import walk_tb
 from types import ModuleType
 from uuid import uuid4
-from .errors import require
+from .errors import LiftError, require
 from .registry import Registry
 
 
@@ -44,4 +45,24 @@ def load_registry(extension_root):
 
 def compile_request(parsed, extension_root):
     registry, pipeline = load_registry(extension_root)
-    return registry.execute(pipeline[1:], parsed, parsed["contract"])
+    try:
+        dsl = registry.execute(pipeline[1:], parsed, parsed["contract"])
+    except Exception as exc:
+        error = exc if isinstance(exc, LiftError) else LiftError(
+            "extension_invalid", f"{type(exc).__name__}: {exc}")
+        error.details["compiler_route"] = registry.route
+        if registry.route_truncated:
+            error.details["compiler_route_truncated"] = True
+        root = Path(extension_root).resolve()
+        checks = []
+        for frame, line in walk_tb(exc.__traceback__):
+            file = Path(frame.f_code.co_filename)
+            if file.parent == root:
+                checks.append({"component": file.name, "function": frame.f_code.co_name, "line": line})
+        if checks:
+            error.details["checks"] = checks[-2:]
+        if error is exc:
+            raise
+        raise error from exc
+    return {"dsl": dsl, "compiler_route": registry.route,
+            **({"compiler_route_truncated": True} if registry.route_truncated else {})}

@@ -7,7 +7,7 @@ import tempfile
 from .agents.host import AgentHost, REPAIR_KINDS
 from .agents.config import BACKENDS, catalog
 from .agents.context import prepare_request
-from .core.errors import LiftError
+from .core.errors import LiftError, with_compiler_route
 from .core.sandbox import CODE_ROOTS, EXTENSIONS, compiler_worker
 from .validation.runtime import RuntimeValidator, add_input_arguments
 
@@ -58,7 +58,7 @@ def main():
                 if result.get('ok'):
                     dsl = work / 'generated.intent.py'
                     dsl.write_text(result['dsl'])
-                    result = validator.validate(dsl, work / 'validation', generated=True)
+                    result = with_compiler_route(validator.validate(dsl, work / 'validation', generated=True), result)
                 if not result.get('ok') and result.get('kind') in REPAIR_KINDS:
                     agent_invoked = True
                     result = AgentHost(request, validator, work, args.model, backend=args.agent_backend).run(result)

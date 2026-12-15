@@ -22,7 +22,8 @@ def main():
         action = request.get("action")
         if action == "parse":
             root = request["extension_root"]
-            result = {"ok": True, "parsed": parse(request["input"], load_overloads(root), load_ast_rules(root))}
+            program, locations = parse(request["input"], load_overloads(root), load_ast_rules(root))
+            result = {"ok": True, "parsed": program, "source_locations": locations}
         elif action == "cuda_dependencies":
             result = {"ok": True, "paths": cuda_dependencies(request["input"])}
         elif action == "inspect":
@@ -32,7 +33,7 @@ def main():
             result["frontend_compatibility"] = {"file": RULES_FILE, "overloads": load_overloads(request["extension_root"])}
             result["frontend_ast"] = {"file": AST_RULES_FILE, "rules": load_ast_rules(request["extension_root"])}
         else:
-            result = {"ok": True, "dsl": compile_request(request["parsed"], request["extension_root"])}
+            result = {"ok": True, **compile_request(request["parsed"], request["extension_root"])}
     except LiftError as exc:
         result = exc.record()
         if action in {"parse", "cuda_dependencies"}:

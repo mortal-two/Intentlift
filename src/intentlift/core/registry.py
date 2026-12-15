@@ -1,5 +1,6 @@
 """Representation contracts and registered stages; no product-specific semantics."""
 from dataclasses import dataclass
+from pathlib import Path
 from .errors import LiftError, failure_diagnostic, require
 
 
@@ -18,6 +19,45 @@ class Registry:
         self.binary = {}
         self.locations = {}
         self.owner = None
+        self.route = []
+        self.route_truncated = False
+        self._active = None
+        self._stage = None
+
+    def run_component(self, function, *args):
+        """Observe an existing dispatch decision without choosing a fallback."""
+        code = getattr(function, "__code__", None)
+        component = (Path(code.co_filename).name if code is not None
+                     else self.locations.get(f"{id(self.stages)}:{self._stage}"))
+        entry = {"stage": self._stage, "component": component,
+                 "function": getattr(function, "__name__", type(function).__name__)}
+        parent = self._active
+        if parent is not None:
+            entry["called_by"] = f"{parent['component']}:{parent['function']}"
+        if len(self.route) < 32:
+            self.route.append(entry)
+        else:
+            self.route_truncated = True
+        self._active = entry
+        try:
+            result = function(*args)
+        except Exception as exc:
+            entry.update(outcome="failed", reason=str(exc)[:240])
+            if isinstance(exc, LiftError) and isinstance(exc.kind, str):
+                entry["kind"] = exc.kind
+            raise
+        finally:
+            self._active = parent
+        entry["outcome"] = "not_applicable" if result is None else "returned"
+        return result
+
+    def note_route(self, reason):
+        if self._active is not None:
+            self._active["reason"] = reason
+
+    def decline(self, reason):
+        self.note_route(reason)
+        return None
 
     def _add(self, table, name, value):
         require(name not in table, f"duplicate registration: {name}", "extension_invalid")
@@ -52,8 +92,9 @@ class Registry:
 
     def execute(self, pipeline, value, context):
         for stage in self.plan(pipeline):
+            self._stage = stage.name
             try:
-                value = stage.run(value, context, self)
+                value = self.run_component(stage.run, value, context, self)
                 valid = self.representations[stage.produces](value)
                 require(valid is not False, f"representation {stage.produces} rejected", "extension_invalid")
             except LiftError as exc:

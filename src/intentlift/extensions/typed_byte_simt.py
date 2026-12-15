@@ -61,10 +61,10 @@ class Interpreter(_warp_matrix.ValueMixin, B.Interpreter):
 
 
 def capture(parsed,context,registry):
-    try: return capture_with(parsed, context, registry, Interpreter)
+    try: return registry.run_component(capture_with, parsed, context, registry, Interpreter)
     except LiftError as error:
         if error.kind != 'capability_missing': raise
-        try: return async_members.capture(parsed, context, registry)
+        try: return registry.run_component(async_members.capture, parsed, context, registry)
         except LiftError as fallback_error:
             if fallback_error.kind != 'capability_missing': raise
             raise error from fallback_error

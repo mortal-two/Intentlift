@@ -7,6 +7,14 @@ def failure_diagnostic(result):
     return {key: result[key] for key in fields if key in result}
 
 
+def with_compiler_route(result, compilation):
+    fields = ('compiler_route', 'compiler_route_truncated')
+    route = {key: compilation[key] for key in fields if key in compilation}
+    if result.get('ok'):
+        return {**result, **route}
+    return {**result, 'details': {**result.get('details', {}), **route}}
+
+
 class LiftError(Exception):
     def __init__(self, kind, message, **details):
         super().__init__(message)

@@ -34,7 +34,7 @@ lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 144 个输入�
 ## 内置检验与 Bench 回归
 
 - Intentlift 与 lift-bench 统一使用 `--contract` 运行。191 个随包合同均能由两边读取，目录外合同可提供独立数据。通过 Bench 的多合同批次验证，`core/vector_add`、FP16 Softmax 启动特化和目录外 NVIDIA 向量加法的内置及外部验证分别通过 5/5、40/40 和 2/2。目录外合同改错独立参考值时，两端均返回 `source_result_mismatch`。
-- 截至 2026-12-15，195 例均有双验通过记录。最新专项用正式编译器 `47cff7630154` 重跑 8 例，内置检验与 Bench 各通过 42/42 组，均未调用 Agent。8 例包括 32×48 和 64×64 对角转置、普通共享内存转置与拷贝、FasterTransformer 原地 Sigmoid 和 Bias–Tanh，以及 HeCBench 原地 GELU 和向量化 ReLU 梯度。本次专项首次通过时有 4 例调用 Agent。专项之外的 187 例沿用历史检验记录。
+- 截至 2026-12-15，195 例均有双验通过记录。最新专项以编译扩展摘要 `faacec186531` 重跑 10 例，内置检验与 Bench 各通过 53/53 组，均未调用 Agent。ReLU 梯度的 512 和 33 两种大小，以及 FasterTransformer 原地 Sigmoid 和 Bias–Tanh，复用了同一个有界半精度转换。32×48 和 64×64 对角转置、普通共享内存转置与拷贝走同一个共享 tile 转换。GELU 的半精度转换因参数条件退让，最终走打包半精度成员转换。FP32 向量加法作为基础回归。专项之外的 185 例沿用历史检验记录。
 - 本轮 Agent 在扩展区补充了转换运算符的真实定义收集、带块同步的共享内存标量转换、C++ 整数除法、私有标量赋值和复合移位。通过内置验证的候选由正常流程保留到正式编译器。核对确认固定框架、Agent 宿主、知识库、验证器以及 8 份原始 CUDA 与合同未被运行中的 Agent 改写。此前 API 503 造成的中断已通过新会话重试恢复。
 - 前端规则入口调整后的代表复核中，向量加法、在线 Softmax、跨块排他扫描和 `warp1` LayerNorm 均通过内置和 Bench 各 5/5，未调用 Agent。
 - 外部 Bench 遮蔽且不可导入时，真实 `vector_add` 在 CUDA 路径、`vector_mul` 在 CPU 路径分别通过 5/5。无 Bench 的独立 wheel 安装环境已跑通 `describe`、`run` 和 `validate`，共享内存拷贝的编译与单独复验各通过 5/5。
@@ -62,7 +62,8 @@ lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 144 个输入�
 - 正常入口在报告能力缺失、生成错误或验证不通过等可修复问题时调用 Agent。候选只修改编译扩展，实际变更提交后由宿主自动重新编译并内置检验。无 Bench 环境实跑 `nvidia_copysharedmem_64x64`，默认 Responses Agent 通过 5/5 组后原子接受候选。已通过真实并发验证确认基线过期的候选会被拒绝。
 - 扩展返回未知错误类别时，编译 worker 以 `extension_invalid` 交回 Agent，并保留原始类别与阶段诊断。固定前端的错误仍单独分类。已检查将 Clang `CXXConstructExpr` 误填为错误类别时的返回字段。
 - 固定前端在原 CUDA 经 nvcc 编译成功后，将匹配 CUDA SDK 候选诊断的 Clang 内建重载缺口交给 Agent。已验收的 `__ldcs` 指针读取和 `__stcs` 写回兼容声明覆盖 6 个 LayerNorm。新转换从 CUDA AST 建立累加和归约的数据流，逐启动域校验三个输出的写回。宽度 257 的 LayerNorm 与在线 Softmax 通过共享的平衡区间选择降低 DSL 嵌套深度。
-- 编译和验证失败通过 `details` 传递具体诊断。宿主按通用错误字段控制流程，`no_progress` 的 `last_failure` 保留该结构。用真实 RMSNorm 生成物核对了执行器诊断经宿主和 Bench 摘要传递，并核对本地工具连接的错误返回。
+- 编译失败在 `details` 中附上扩展检查位置、实际组件调用和同次 CUDA 解析保留的声明证据。隔离复现真实 ReLU 梯度的历史失败，诊断定位到第 20 行的 `const int VectorSize`，列出 `IntegerLiteral(8)` 与 `CUDAConstantAttr`。两次解析的 Clang ID 不同，经声明证据归一化后得到相同的无进展比较结果。另用真实 Sigmoid 的局部 `index` 声明核对声明位置和多个引用位置。默认 API Agent 从正常流程接到 ReLU 失败后完成隔离修复，内置与 Bench 各通过 6/6。
+- `compiler_route` 记录已接入的编译组件实际返回、因适用条件退让或失败的情况。Intentlift 与 Bench 摘要保留组件、原因和编译扩展摘要。API Agent 隔离修复后，用同一份候选复跑 ReLU 梯度 512、33 和 FP16 Sigmoid，均复用半精度成员转换。内置检验与 Bench 各通过 17/17，复跑均未调用 Agent。
 - CUDA 调用读取已解析的声明和直接实参。所需的限定名或模板源码拼写缺失时，诊断保留调用引用类型、声明和宏展开状态。已用真实 Softmax AST 核对 `__int_as_float` 的整数位模式、重载取负和两个 `AllReduce` 模板实例。候选目录内的缺失文件通过文件未找到诊断返回，目录越界检查继续生效。
 - 候选检查通过 AST 识别对入口名、路径或摘要的直接比较和分派，并在拒绝时返回候选文件及行号。两条同名为 `copy` 的 CUDA 用例均已在正常流程通过。整算子模板仍需审查捕获结果保留的源码语义和发射过程。数值达标的模板产物仍判为未通过。
 

@@ -39,15 +39,15 @@ def capture_half(parsed, context, registry):
     outs = [i for i, a in enumerate(abi) if a['mode'] in {'output', 'inout'}]
     if (not abi or len(ps) != len(abi) or len(outs) != 1 or
         any(a['dtype'] != 'f16' or a['mode'] not in {'input', 'output', 'inout'} for a in abi)):
-        return None
+        return registry.decline('Expected matching CUDA parameters, an FP16 ABI and exactly one output or InOut')
     for p, a in zip(ps, abi):
         if (ty(p) not in {'half *', '__half *', 'half2 *', '__half2 *'} or p.get('name') != a['name'] or
             (a['mode'] in {'output', 'inout'} and (qual_type(p) or '').startswith('const ')) or
             not 1 <= len(a['shape']) <= 2 or any(type(d) is not int or d <= 0 for d in a['shape'])):
-            return None
+            return registry.decline(f"Parameter {a['name']} does not match the rank-1 or rank-2 half pointer ABI")
     body = next((x for x in children(fn) if x.get('kind') == 'CompoundStmt'), None)
     if body is None:
-        return None
+        return registry.decline('CUDA entry has no compound statement body')
     grid, block = c['grid'], c['block']; out = outs[0]; shape = tuple(abi[out]['shape']); n = math.prod(shape)
     need(c['shared_mem'] == 0 and grid[1:] == [1, 1] and block[1:] == [1, 1]
          and all(type(v) is int and 0 < v <= 1024 for v in grid + block)
@@ -344,17 +344,17 @@ def capture_half(parsed, context, registry):
 
 def capture(parsed, context, registry):
     try:
-        result = capture_half(parsed, context, registry)
+        result = registry.run_component(capture_half, parsed, context, registry)
     except LiftError as error:
         if error.kind != 'capability_missing':
             raise
         try:
-            return segmented_dot_pipeline.capture(parsed, context, registry)
+            return registry.run_component(segmented_dot_pipeline.capture, parsed, context, registry)
         except LiftError as fallback_error:
             if fallback_error.kind != 'capability_missing':
                 raise
             raise error from fallback_error
-    return result if result is not None else segmented_dot_pipeline.capture(parsed, context, registry)
+    return result if result is not None else registry.run_component(segmented_dot_pipeline.capture, parsed, context, registry)
 
 
 def emit(program, context, registry):

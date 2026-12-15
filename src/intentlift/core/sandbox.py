@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+from .cuda_diagnostics import add_declarations
 from .errors import LiftError
 from .extension_tree import extension_lock, fingerprint
 
@@ -72,8 +73,11 @@ def compiler_worker(request, *, diagnose_source=False):
                 return parsed
             result = (run_worker({'parsed': parsed['parsed'], **destination}, [extension_root])
                       if parsed.get('ok') else parsed)
-            if diagnose_source and parsed.get('ok') and result.get('kind') in {'capability_missing', 'extension_invalid'}:
-                from ..agents.source_ast import describe_structure
+            if parsed.get('ok') and not result.get('ok'):
+                details = result.setdefault('details', {})
+                add_declarations(details, parsed['parsed'], parsed['source_locations'])
+                if diagnose_source and result.get('kind') in {'capability_missing', 'extension_invalid'}:
+                    from ..agents.source_ast import describe_structure
 
-                result.setdefault('details', {})['input_structure'] = describe_structure(parsed['parsed'])
+                    details['input_structure'] = describe_structure(parsed['parsed'])
     return {**result, 'compiler_sha256': compiled_from}

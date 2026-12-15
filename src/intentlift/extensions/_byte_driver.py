@@ -9,12 +9,17 @@ ty=B.ty
 def capture_with(parsed,context,registry,engine):
     abi=parsed['contract']['parameters']; fn=parsed['function']; c=parsed['contract']
     ps=[z for z in children(fn) if z.get('kind')=='ParmVarDecl']
-    if not abi or len(ps)!=len(abi): return async_members.capture(parsed,context,registry)
+    if not abi or len(ps)!=len(abi):
+        registry.note_route('CUDA parameters and contract ABI do not match in count')
+        return registry.run_component(async_members.capture, parsed, context, registry)
     for a,p in zip(abi,ps):
         if a['dtype']!='f16' or a['mode'] not in {'input','output'} or ty(p)!='half_t *' or a['name']!=p.get('name') or not a['shape'] or any(type(d) is not int or d<=0 for d in a['shape']) or a['mode']=='output' and (qual_type(p) or '').startswith('const '):
-            return async_members.capture(parsed,context,registry)
+            registry.note_route(f"Parameter {a['name']} does not match the half_t input/output ABI")
+            return registry.run_component(async_members.capture, parsed, context, registry)
     body=next((z for z in children(fn) if z.get('kind')=='CompoundStmt'),None)
-    if body is None or not any(z.get('kind')=='CUDASharedAttr' for z in walk(body)): return async_members.capture(parsed,context,registry)
+    if body is None or not any(z.get('kind')=='CUDASharedAttr' for z in walk(body)):
+        registry.note_route('No shared-memory declaration in the CUDA entry body')
+        return registry.run_component(async_members.capture, parsed, context, registry)
     outs=[s for s,a in enumerate(abi) if a['mode']=='output']
     need(outs and len({tuple(abi[s]['shape']) for s in outs})==1,'byte SIMT output domains differ')
     shape=abi[outs[0]]['shape']; need(len(shape)>=2,'byte SIMT row domain requires rank at least two')

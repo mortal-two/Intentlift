@@ -168,16 +168,18 @@ class Interpreter(S.Interpreter):
             return
         return super().statement(x,active)
 
-def capture(parsed):
+def capture(parsed, registry):
     c=parsed['contract'];abi=c['parameters'];fn=parsed['function'];ps=[z for z in children(fn) if z.get('kind')=='ParmVarDecl']
-    if not abi or len(ps)!=len(abi):return None
+    if not abi or len(ps)!=len(abi):return registry.decline('CUDA parameters and contract ABI do not match in count')
     for p,a in zip(ps,abi):
-        if a['dtype']!='f32' or a['mode'] not in {'input','output','inout'} or ty(p)!='float *' or not 1<=len(a['shape'])<=4 or any(type(n)is not int or n<=0 for n in a['shape']) or a['mode']!='input' and qual_type(p).startswith('const '):return None
+        if a['dtype']!='f32' or a['mode'] not in {'input','output','inout'} or ty(p)!='float *' or not 1<=len(a['shape'])<=4 or any(type(n)is not int or n<=0 for n in a['shape']) or a['mode']!='input' and qual_type(p).startswith('const '):
+            return registry.decline(f"Parameter {a['name']} does not match the scalar FP32 pointer ABI")
     outs=[i for i,a in enumerate(abi) if a['mode'] in {'output','inout'}]
-    if not outs or c['shared_mem']<=0:return None
-    if c['grid'][1:]!=[1,1] or c['block'][1:]!=[1,1] or any(type(n)is not int or n<=0 for n in c['grid']+c['block']) or c['block'][0]>1024 or c['grid'][0]*c['block'][0]>4096:return None
+    if not outs or c['shared_mem']<=0:return registry.decline('Expected an output and positive dynamic shared memory')
+    if c['grid'][1:]!=[1,1] or c['block'][1:]!=[1,1] or any(type(n)is not int or n<=0 for n in c['grid']+c['block']) or c['block'][0]>1024 or c['grid'][0]*c['block'][0]>4096:
+        return registry.decline('Launch exceeds the supported one-dimensional shared scalar domain')
     body=next((z for z in children(fn) if z.get('kind')=='CompoundStmt'),None)
-    if body is None:return None
+    if body is None:return registry.decline('CUDA entry has no compound statement body')
     it=Interpreter(parsed,abi,ps)
     for bx in range(c['grid'][0]):
         it.bx=bx;it.env=[{} for _ in range(c['block'][0])];it.shared={};it.readers={};it.writers={}

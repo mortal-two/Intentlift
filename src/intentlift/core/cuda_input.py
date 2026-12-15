@@ -1,4 +1,5 @@
 """Select and normalize the CUDA definition before running extensions."""
+from bisect import bisect_right
 import hashlib
 import json
 from pathlib import Path
@@ -23,17 +24,28 @@ def source_bytes(location, source, path):
     return source[lo:hi] if 0 <= lo < hi <= len(source) else None
 
 
-def normalize(node, source, path, entry, function_kinds, source_text_kinds):
+def normalize(node, source, path, entry, function_kinds, source_text_kinds, locations, line_starts):
     """Keep semantic AST data and the explicit token spelling of resolved callees."""
     if isinstance(node, list):
         for item in node:
-            normalize(item, source, path, entry, function_kinds, source_text_kinds)
+            normalize(item, source, path, entry, function_kinds, source_text_kinds, locations, line_starts)
         return
     if not isinstance(node, dict):
         return
 
     location = node.pop("range", {})
-    node.pop("loc", None)
+    loc = node.pop("loc", None) or location.get("begin", {})
+    if node.get("id") and (node.get("kind", "").endswith("Decl")
+                           or "referencedDecl" in node or "referencedMemberDecl" in node):
+        macro = "expansionLoc" in loc
+        loc = loc.get("expansionLoc", loc)
+        offset = loc.get("offset")
+        if (type(offset) is int and 0 <= offset < len(source) and "includedFrom" not in loc
+                and ("file" not in loc or Path(loc["file"]).resolve() == path)):
+            line = bisect_right(line_starts, offset)
+            locations[node["id"]] = {"line": line, "column": offset - line_starts[line - 1] + 1}
+            if macro:
+                locations[node["id"]]["macro_expanded"] = True
     node.pop("mangledName", None)
     if node.get("kind") in source_text_kinds:
         spelling = source_bytes(location, source, path)
@@ -53,7 +65,7 @@ def normalize(node, source, path, entry, function_kinds, source_text_kinds):
             if spelling is not None:
                 node["spelling"] = b"".join(spelling.split()).decode("latin-1")
     for value in node.values():
-        normalize(value, source, path, entry, function_kinds, source_text_kinds)
+        normalize(value, source, path, entry, function_kinds, source_text_kinds, locations, line_starts)
 
 
 def cubin_command(nvcc, arch, contract, image):
@@ -196,8 +208,10 @@ def parse(request, overloads=(), ast_rules=None):
             "source changed while Clang parsed it", "input_invalid")
     function_kinds = set(ast_rules["function_kinds"])
     source_text_kinds = set(ast_rules["source_text_kinds"])
+    locations = {}
+    line_starts = [0, *(match.end() for match in re.finditer(rb"\n", source))]
     for node in (function, helpers, records, constants):
-        normalize(node, source, path, request["entry"], function_kinds, source_text_kinds)
+        normalize(node, source, path, request["entry"], function_kinds, source_text_kinds, locations, line_starts)
     contract = {key: request[key] for key in ("grid", "block", "shared_mem")}
     contract["parameters"] = [
         {key: parameter[key] for key in ("position", "name", "dtype", "shape", "mode", "kind", "input_range")
@@ -205,4 +219,4 @@ def parse(request, overloads=(), ast_rules=None):
         for parameter in request["parameters"]
     ]
     return {"function": function, "device_functions": helpers, "records": records,
-            "constants": constants, "contract": contract}
+            "constants": constants, "contract": contract}, locations

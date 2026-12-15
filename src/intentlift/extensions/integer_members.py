@@ -10,11 +10,12 @@ from .simt_members import need
 from ._dsl_emit import parallel_headers
 
 
-def capture_integer(parsed):
+def capture_integer(parsed, registry):
     c=parsed['contract']; abi=c['parameters']; fn=parsed['function']; ps=[p for p in children(fn) if p.get('kind')=='ParmVarDecl']
-    if not abi or len(abi)!=len(ps): return None
-    if not all(a['dtype']=='i32' and a['mode'] in {'input','output','inout'} and M.typ(p)=='int *' and len(a['shape'])==1 and type(a['shape'][0])is int and a['shape'][0]>0 for a,p in zip(abi,ps)): return None
-    if not any(a['mode']=='inout' for a in abi): return None
+    if not abi or len(abi)!=len(ps): return registry.decline('CUDA parameters and contract ABI do not match in count')
+    if not all(a['dtype']=='i32' and a['mode'] in {'input','output','inout'} and M.typ(p)=='int *' and len(a['shape'])==1 and type(a['shape'][0])is int and a['shape'][0]>0 for a,p in zip(abi,ps)):
+        return registry.decline('Expected a rank-1 int pointer ABI')
+    if not any(a['mode']=='inout' for a in abi): return registry.decline('No InOut argument in the integer ABI')
     need(c['grid'][1:]==c['block'][1:]==[1,1] and 0<c['block'][0]<=1024 and 0<c['grid'][0]<=16,'integer launch analysis bound')
     body=next((z for z in children(fn) if z.get('kind')=='CompoundStmt'),None)
     need(body is not None,'integer entry body missing')

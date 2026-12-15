@@ -193,17 +193,18 @@ def capture_tile(parsed,context,registry):
     """Non-destructive applicability gate for the shared tile proof."""
     fn=parsed['function']; abi=parsed['contract']['parameters']
     params=[p for p in children(fn) if p.get('kind')=='ParmVarDecl']
-    if len(params)!=2 or len(abi)!=2: return None
-    if [a['mode'] for a in abi]!=['output','input']: return None
+    if len(params)!=2 or len(abi)!=2: return registry.decline('Expected two parameters')
+    if [a['mode'] for a in abi]!=['output','input']: return registry.decline('Expected an output parameter followed by an input')
     if any(a['dtype']!='f32' or len(a['shape'])!=2 or a['name']!=p.get('name')
-           for a,p in zip(abi,params)): return None
-    if [qual_type(p) for p in params]!=['float *','const float *']: return None
+           for a,p in zip(abi,params)): return registry.decline('Expected a matching rank-2 FP32 ABI')
+    if [qual_type(p) for p in params]!=['float *','const float *']: return registry.decline('Expected float * and const float *')
     body=next((n for n in children(fn) if n.get('kind')=='CompoundStmt'),None)
-    if body is None: return None
+    if body is None: return registry.decline('CUDA entry has no compound statement body')
     shared=[n for n in walk(body) if n['kind']=='VarDecl' and
             any(c['kind']=='CUDASharedAttr' for c in children(n))]
-    if len(shared)!=1 or not re.fullmatch(r'float\[\d+\]\[\d+\]',qual_type(shared[0])): return None
-    return capture(parsed,context,registry)
+    if len(shared)!=1 or not re.fullmatch(r'float\[\d+\]\[\d+\]',qual_type(shared[0])):
+        return registry.decline('Expected one statically sized rank-2 shared FP32 tile')
+    return registry.run_component(capture, parsed, context, registry)
 
 
 def register(registry):
