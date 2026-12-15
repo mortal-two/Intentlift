@@ -434,6 +434,17 @@ class OrderedKernel:
             loop = body[0]
             extents.extend(self.bind_parallel(loop))
             body = loop.body
+        if not extents and len(body) > 1 and all(self.parallel(loop) for loop in body):
+            unit_extent = next((dimension_expression(name, axis) for name, view in self.views.items()
+                                if view['mode'] != 'input' for axis, extent in enumerate(view['shape'])
+                                if extent == 1), None)
+            if unit_extent is not None:
+                raise LiftError('bench_unsupported',
+                                'Sibling top-level parallel loops require a common owner in the ordered executor. '
+                                'Use the unit view dimension for one outer I.parallel and preserve bounded writes '
+                                'and existing InOut values under that owner.',
+                                diagnostic_code='ordered_parallel_owner', line=body[0].lineno,
+                                parallel_lines=[loop.lineno for loop in body], owner_extent=unit_extent)
         size = math.prod(extents)
         require(0 < len(extents) <= 4 and 0 < size < (1 << 30),
                 'unsupported ordered execution domain', 'bench_unsupported')

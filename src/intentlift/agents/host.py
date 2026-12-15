@@ -52,34 +52,40 @@ def function(name, description, properties=None, required=None):
 TEXT = {'type': 'string'}
 OFFSET = {'type': 'integer', 'minimum': 0, 'maximum': 2147483647}
 TOOLS = [
-    function('task_context', 'Read the actual CUDA input, current failure, observations and rules file path.'),
-    function('inspect', 'Query candidate component registrations and normal pipeline.'),
-    function('cuda_ast', 'Read resolved AST nodes for the current CUDA input. Definition 0 is the entry. Definition -1 lists reachable functions, record types and constants.',
+    function('task_context', 'Read the request, cuda_source, failure, observations, needs_repair and rules_path for this session.'),
+    function('inspect', 'Read the candidate pipeline, registered components, frontend_ast rules and frontend compatibility declarations.'),
+    function('cuda_ast', 'Read the current CUDA parsed with candidate frontend rules. Use definition=-1 and offset=0 to list definitions, then a returned definition index to read nodes. Definition 0 is the entry. Follow next_offset for more nodes.',
              {'definition': {'type': 'integer', 'minimum': -1},
               'offset': OFFSET},
              ['definition', 'offset']),
-    function('list_cuda_headers', 'List headers actually included by this CUDA input. Use an empty query for all paths, or filter by a path substring. Use offset 0 for the first page.',
+    function('list_cuda_headers', 'List headers actually included by Clang for this input. Start at offset=0. Empty query lists paths. A nonempty query matches a path substring.',
              {'query': TEXT, 'offset': OFFSET}, ['query', 'offset']),
-    function('read_cuda_header', 'Read an indexed CUDA dependency by line windows. With a query, return matching lines and their numbers. Without a query, offset is the first line minus one.',
+    function('read_cuda_header', 'Read a dependency using its index from list_cuda_headers. Empty query reads a line window with offset=first_line-1. A nonempty query returns matching source lines and line numbers.',
              {'index': OFFSET, 'query': TEXT, 'offset': OFFSET}, ['index', 'query', 'offset']),
-    function('read_file', 'Read compiler/knowledge by repository-relative path, component filename or approved absolute path.', {'path': TEXT}, ['path']),
-    function('propose_changes', 'Submit complete candidate extension files for automatic recompilation and runtime validation. Explain functional generality and preservation.',
+    function('read_file', 'Read compiler or knowledge files by repository-relative path, component filename or approved absolute path. Also reads the current CUDA source.', {'path': TEXT}, ['path']),
+    function('propose_changes',
+             'Submit one change group using paths relative to extensions/. '
+             'Set content to complete file text to add or replace a file. '
+             'Set content to null to delete an existing extension file and update its references in the same group. '
+             'Actual changes automatically recompile and validate the current CUDA. '
+             'Explain the semantic effect in functional_basis and the retained behavior in preservation_analysis.',
              {'files': {'type': 'array', 'items': {'type': 'object',
-                        'properties': {'path': TEXT, 'content': TEXT}, 'required': ['path', 'content'], 'additionalProperties': False}},
+                        'properties': {'path': TEXT, 'content': {'type': ['string', 'null']}},
+                        'required': ['path', 'content'], 'additionalProperties': False}},
               'functional_basis': TEXT, 'preservation_analysis': TEXT}, ['files', 'functional_basis', 'preservation_analysis']),
-    function('edit_extensions', 'Replace uniquely matching source text in existing candidate extension files. The edit group is checked, compiled and validated just like complete file proposals.',
+    function('edit_extensions', 'Edit existing candidate extension files as one change group using paths relative to extensions/. Each old_text must match exactly once. Actual changes trigger the same recompilation and validation as propose_changes. Provide the same functional_basis and preservation_analysis.',
              {'edits': {'type': 'array', 'items': {'type': 'object', 'properties': {
                          'path': TEXT, 'old_text': TEXT, 'new_text': TEXT},
                          'required': ['path', 'old_text', 'new_text'], 'additionalProperties': False}},
               'functional_basis': TEXT, 'preservation_analysis': TEXT}, ['edits', 'functional_basis', 'preservation_analysis']),
-    function('compile', 'Run the normal compiler on the candidate extensions. Large DSL outputs are accessible through read_generated.'),
-    function('read_generated', 'Read a bounded line and column window from DSL produced during this session.',
+    function('compile', 'Compile the current CUDA with candidate extensions. Returns attempt and DSL, or a preview and line count for large DSL. Use read_generated for the remaining source.'),
+    function('read_generated', 'Read DSL generated in this session using its attempt and the location from the diagnostic. line and column start at 1.',
              {'attempt': {'type': 'integer', 'minimum': 1},
               'line': {'type': 'integer', 'minimum': 1, 'maximum': 2147483647},
               'column': {'type': 'integer', 'minimum': 1, 'maximum': 2147483647}},
              ['attempt', 'line', 'column']),
-    function('validate', 'Recompile current candidate and run the protected runtime validator on the exact generated DSL.'),
-    function('stop', 'Report evidence for no progress, forbidden boundary, or proven DSL expression obstacle.',
+    function('validate', 'Recompile the current CUDA with candidate extensions and run protected runtime validation on that DSL. A successful repair is accepted and published by the host.'),
+    function('stop', 'Request an evidenced stop. Set kind to no_progress, boundary_required or dsl_expression_obstacle. evidence states the concrete blocker. next_requirement states what is needed to continue. The host may return review_agent_stop for a no_progress request.',
              {'kind': {'type': 'string', 'enum': sorted(STOP_KINDS)}, 'evidence': TEXT,
               'next_requirement': TEXT}, ['kind', 'evidence', 'next_requirement']),
 ]
@@ -246,11 +252,18 @@ class AgentHost:
     def propose_changes(self, files, functional_basis, preservation_analysis):
         require(self.needs_repair, "normal compilation needs no Agent modification", "boundary_required")
         require(functional_basis.strip() and preservation_analysis.strip(), 'generality and preservation explanations required', 'boundary_required')
-        require(files, 'empty changes do not add a capability', 'boundary_required')
+        require(files, 'empty compiler change group', 'boundary_required')
         staged = {}
         for item in files:
             path = self.editable_extension(item['path'])
             content = item['content']
+            if content is None:
+                require(path.name not in {'pipeline.json', AST_RULES_FILE},
+                        'required compiler declaration file must be kept', 'extension_invalid', file=path.name)
+                require(path.is_file(), 'delete requires an existing candidate file',
+                        'extension_invalid', file=path.name)
+                staged[path.name] = None
+                continue
             require(len(content) <= 200_000, 'component too large', 'boundary_required')
             if path.suffix == '.py':
                 IdentityDispatch(path.name).visit(ast.parse(content))
@@ -263,7 +276,11 @@ class AgentHost:
             staged[path.name] = content
         before = fingerprint(self.candidate)
         for name, content in staged.items():
-            (self.candidate / name).write_text(content)
+            path = self.candidate / name
+            if content is None:
+                path.unlink()
+            else:
+                path.write_text(content)
         after = fingerprint(self.candidate)
         self.changes.append({'files': list(staged), 'functional_basis': functional_basis,
                              'preservation_analysis': preservation_analysis,
@@ -322,10 +339,10 @@ class AgentHost:
                 if state != self.reviewed_stop:
                     self.reviewed_stop = state
                     return LiftError('extension_invalid',
-                                     'Review the reported next requirement in the current session. If it is a '
-                                     'compiler change you can test, implement a coherent portion and use the resulting '
-                                     'diagnostic to continue. Otherwise identify the missing evidence that prevents a '
-                                     'distinct attempt and report no_progress again.',
+                                     'Reconsider next_requirement using last_failure. If a compiler change can be '
+                                     'tested in this session, submit a coherent part and continue from its diagnostic. '
+                                     'If no distinct attempt can be tested, identify the missing evidence and call '
+                                     'stop with kind=no_progress again.',
                                      diagnostic_code='review_agent_stop', last_failure=latest,
                                      next_requirement=args['next_requirement']).record()
             self.stopped = {'ok': False, **args}
@@ -357,7 +374,8 @@ class AgentHost:
                             **self.stop_diagnostics('repeated_idle')}
         self.seen_idle.add(state)
         return LiftError('extension_invalid',
-                         'Use the registered tools for an evidence-based next step or stop with concrete evidence.').record()
+                         'Call a registered tool for the next evidence-based action, or call stop with concrete '
+                         'evidence and next_requirement.').record()
 
     def invoke(self, name, args):
         # MCP clients may submit tools concurrently; candidate changes and runtime
@@ -404,7 +422,8 @@ class AgentHost:
                                     'next_requirement': 'a distinct evidence-based compiler modification',
                                     **self.stop_diagnostics('repeated_failure')}
                 else:
-                    result['next_step_required'] = 'Identical failure with unchanged code. Modify with new evidence or report no_progress.'
+                    result['next_step_required'] = ('The compiler state and diagnostic are unchanged. Submit a change '
+                                                    'based on new evidence, or call stop with kind=no_progress.')
                     self.warned_states.add(signature)
             self.failed_states.add(signature)
         if result.get('kind') == 'source_result_mismatch':

@@ -11,6 +11,7 @@ from ..core.sandbox import SOURCE_ROOT
 
 REPAIRABLE_OUTPUT_DIAGNOSTICS = {
     'parallel_literal_extent', 'f16_unary_negation', 'ordered_if_statement', 'ordered_index_not_proven',
+    'ordered_parallel_owner',
 }
 
 

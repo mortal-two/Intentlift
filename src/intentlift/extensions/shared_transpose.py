@@ -7,7 +7,9 @@ from intentlift.core.errors import require
 from ._cuda_ast import children, qual_type, unwrap, assignment
 from . import tail_pointwise, cuda
 
-OPS={'+':operator.add,'-':operator.sub,'*':operator.mul,'%':operator.mod}
+OPS={'+':operator.add,'-':operator.sub,'*':operator.mul,'%':operator.mod,
+     '/':operator.floordiv,'==':operator.eq,'!=':operator.ne,
+     '<':operator.lt,'<=':operator.le,'>':operator.gt,'>=':operator.ge}
 
 def walk(node):
     if 'kind' not in node:return
@@ -53,20 +55,21 @@ def capture(parsed,context,registry):
         if kind=='IntegerLiteral':return int(node['value'])
         if kind=='DeclRefExpr':
             key=node['referencedDecl']['id']
-            require(key in env,'tile index reads unknown local')
+            require(key in env and env[key] is not None,'tile index reads unknown or uninitialized local')
             return env[key]
         if kind=='PseudoObjectExpr':
             names={x.get('referencedDecl',{}).get('name') for x in walk(node) if x['kind']=='DeclRefExpr'}
             members={x.get('name') for x in walk(node) if x['kind']=='MemberExpr'}
             require(len(names)==len(members)==1,'unsupported tile coordinate')
             name=next(iter(names));member=next(iter(members))
-            require(name in {'threadIdx','blockIdx'} and member in
+            require(name in {'threadIdx','blockIdx','gridDim','blockDim'} and member in
                     {'__fetch_builtin_x','__fetch_builtin_y','__fetch_builtin_z'},'unsupported launch axis')
             return env[name]['xyz'.index(member[-1])]
         require(kind=='BinaryOperator' and node.get('opcode') in OPS and len(children(node))==2,
                 'unsupported integer tile expression')
         a,b=(calc(x,env) for x in children(node))
-        require(node['opcode']!='%' or b>0,'invalid index remainder')
+        require(node['opcode'] not in {'%','/'} or (a>=0 and b>0),
+                'tile division requires nonnegative dividend and positive divisor')
         result=OPS[node['opcode']](a,b)
         require(-(1<<31)<=result<(1<<31),'tile index overflow')
         return result
@@ -133,23 +136,33 @@ def capture(parsed,context,registry):
                 for x in walk(barrier)) and not any(x['kind']=='ArraySubscriptExpr' for x in walk(barrier)),
             'tile copy must have a group sync barrier')
     def setup(env):
-        for stmt in statements[:first]:
-            if stmt['kind']=='DeclStmt':
+        def execute(stmt):
+            kind=stmt['kind']
+            if kind=='CompoundStmt':
+                for child in children(stmt):execute(child)
+            elif kind=='IfStmt':
+                parts=children(stmt)
+                require(len(parts) in {2,3},'unsupported tile setup conditional')
+                condition=calc(parts[0],env)
+                if condition:execute(parts[1])
+                elif len(parts)==3:execute(parts[2])
+            elif kind=='DeclStmt':
                 for decl in children(stmt):
                     if decl['id']==tile['id']:continue
                     if qual_type(decl) in {'int','const int'}:
-                        require(len(children(decl))==1,'uninitialized tile local')
-                        env[decl['id']]=calc(children(decl)[0],env)
+                        require(len(children(decl))<=1,'unsupported tile local initializer')
+                        env[decl['id']]=calc(children(decl)[0],env) if children(decl) else None
                     else:require('thread_block' in qual_type(decl),'unexpected tile local')
             else:
                 dst,value=assignment(stmt);key=ref(dst)
                 require(key in env,'unknown tile reassignment')
                 env[key]=calc(value,env)
+        for stmt in statements[:first]:execute(stmt)
     owners={}
     for coord in itertools.product(*(range(x) for x in grid)):
         staged={};envs=[]
         for lane in itertools.product(*(range(x) for x in block)):
-            env={'blockIdx':coord,'threadIdx':lane};setup(env);envs.append(env)
+            env={'blockIdx':coord,'threadIdx':lane,'gridDim':grid,'blockDim':block};setup(env);envs.append(env)
             iv,values,stmt=loop(statements[first],env)
             for i in values:
                 e={**env,iv:i};copy=guarded(stmt,e)
@@ -175,6 +188,23 @@ def capture(parsed,context,registry):
     require(identity or transposed,'tile provenance is neither copy nor transpose')
     return {'parameters':abi,'shape':(rows,cols),'store':0,
             'expression':{'op':'read','slot':1,'axes':(0,1) if identity else (1,0)}}
+
+def capture_tile(parsed,context,registry):
+    """Non-destructive applicability gate for the shared tile proof."""
+    fn=parsed['function']; abi=parsed['contract']['parameters']
+    params=[p for p in children(fn) if p.get('kind')=='ParmVarDecl']
+    if len(params)!=2 or len(abi)!=2: return None
+    if [a['mode'] for a in abi]!=['output','input']: return None
+    if any(a['dtype']!='f32' or len(a['shape'])!=2 or a['name']!=p.get('name')
+           for a,p in zip(abi,params)): return None
+    if [qual_type(p) for p in params]!=['float *','const float *']: return None
+    body=next((n for n in children(fn) if n.get('kind')=='CompoundStmt'),None)
+    if body is None: return None
+    shared=[n for n in walk(body) if n['kind']=='VarDecl' and
+            any(c['kind']=='CUDASharedAttr' for c in children(n))]
+    if len(shared)!=1 or not re.fullmatch(r'float\[\d+\]\[\d+\]',qual_type(shared[0])): return None
+    return capture(parsed,context,registry)
+
 
 def register(registry):
     registry.stage('cuda.shared_transpose','cuda_ast','pointwise',capture)

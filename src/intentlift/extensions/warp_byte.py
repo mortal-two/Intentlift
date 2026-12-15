@@ -187,9 +187,18 @@ def capture_warp(parsed):
 
 def capture(parsed,context,registry):
     from .integer_members import capture_integer
+    from . import bounded_half
+    result = bounded_half.capture_half(parsed, context, registry)
+    if result is not None: return result
     result=capture_integer(parsed)
     if result is not None: return result
     result=capture_warp(parsed)
+    if result is not None: return result
+    # Static two-dimensional shared copies have a separate full-launch
+    # provenance proof. Dispatch before the scalar-shared ABI checker, which
+    # intentionally accepts a different parameter ordering and domain.
+    from . import shared_transpose
+    result=shared_transpose.capture_tile(parsed,context,registry)
     if result is not None: return result
     from . import _shared_scalar
     result=_shared_scalar.capture(parsed)
@@ -199,6 +208,12 @@ def capture(parsed,context,registry):
 
 def emit(program,context,registry):
     e=program['expression']
+    if e['op']=='bounded_half':
+        from . import bounded_half
+        return bounded_half.emit(program, context, registry)
+    if e['op']=='read':
+        from . import intentdsl
+        return intentdsl.emit(program,context,registry)
     if e['op']=='block_scalar_ssa':
         from . import _shared_scalar
         return _shared_scalar.emit(program)

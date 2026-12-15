@@ -135,7 +135,7 @@ CLI 使用独立临时 HOME 和只读文件系统，原项目、Bench 和参考�
 }
 ```
 
-MCP 初始化提供核心规则。`task_context` 提供实际 CUDA、失败信息和 `rules_path`，`inspect` 查看编译管线，`read_file` 读取规则和组件。`cuda_ast` 分页查看实际 Clang AST，`read_generated` 按会话中的编译编号、行和列查看生成的 DSL。`propose_changes` 提交实际变更后，由宿主自动重新编译并检验。也可通过 `compile`、`validate` 或 `stop` 触发对应操作。正常编译和检验通过时直接返回结果。
+MCP 初始化提供核心规则。`task_context` 提供实际 CUDA、失败信息和 `rules_path`，`inspect` 查看编译管线，`read_file` 读取规则和组件。`cuda_ast` 分页查看实际 Clang AST，`read_generated` 按会话中的编译编号、行和列查看生成的 DSL。`propose_changes` 可以在同组新增、替换或删除扩展文件，删除时将 `content` 设为 `null`，并在同组更新相关引用。实际变更由宿主自动重新编译并检验。也可通过 `compile`、`validate` 或 `stop` 触发对应操作。正常编译和检验通过时直接返回结果。
 
 失败结果的 `kind`、`message` 以及适用时的 `stage`、`diagnostic_code` 位于顶层，操作数、行号和其他具体诊断位于 `details`。`no_progress` 的 `last_failure` 使用相同结构。
 

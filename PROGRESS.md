@@ -1,6 +1,6 @@
 # 项目进度
 
-最近更新于 2026-12-10。本文件汇总 Intentlift、lift-bench 和 CompilerInfra-lift 各领域的最新状态。每次在对应章节更新范围、最新验证结果和待解决事项，保留其他领域仍有效的结论。
+最近更新于 2026-12-15。本文件汇总 Intentlift、lift-bench 和 CompilerInfra-lift 各领域的最新状态。每次在对应章节更新范围、最新验证结果和待解决事项，保留其他领域仍有效的结论。
 
 ## 项目结构
 
@@ -15,9 +15,9 @@
 | --- | --- |
 | 原始数据集及启动变体 | Bench 绑定 51 个 CUDA 快照，51 个通过、0 个未通过。3 个 FP16 Softmax 启动变体均有两套验证各 40/40 的通过记录。 |
 | 公开 CUDA 源码 | 固定收录 BabelStream、CCCL、NVIDIA CUDA Samples、CUTLASS、FlashInfer、HeCBench 和 RAJAPerf。索引识别 8,012 个定义位置、7,913 段不同定义文本，包含模板、库内部入口、生成源码和测试。 |
-| 公开 CUDA 可运行输入 | 140 份固定 ABI 输入。最新全量复核中，132 份通过，其中 93 份直接通过、39 份经 Agent 扩充后通过。其余 8 份在交付 DSL 前停止。两 tile 因果 FlashAttention、三分区原地扫描和两段 K tile 的 BF16 混合精度 GEMM 均由固定基线通过。 |
+| 公开 CUDA 可运行输入 | 144 份固定 ABI 输入。最新新增 FasterTransformer 的半精度原地 Sigmoid 和 Bias–Tanh，各随包提供五组固定输入与独立参考。NVIDIA `simpleTemplates` 和三层 `dwtHaar1D` 也各有五组独立参考和双验记录。 |
 
-lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 140 个输入的 CUDA 源码和元数据摘要。191 个输入合同使用同一公开入口。新增三份合同随 Bench 分发 15 组固定输入和独立参考输出。公开输入的上游版本和许可证随 Bench 发布。
+lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 144 个输入的 CUDA 源码和元数据摘要。195 个输入合同使用同一公开入口。公开输入的上游版本和许可证随 Bench 发布。
 
 ## 编译器能力
 
@@ -34,7 +34,7 @@ lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 140 个输入�
 ## 内置检验与 Bench 回归
 
 - Intentlift 与 lift-bench 统一使用 `--contract` 运行。191 个随包合同均能由两边读取，目录外合同可提供独立数据。通过 Bench 的多合同批次验证，`core/vector_add`、FP16 Softmax 启动特化和目录外 NVIDIA 向量加法的内置及外部验证分别通过 5/5、40/40 和 2/2。目录外合同改错独立参考值时，两端均返回 `source_result_mismatch`。
-- 截至 2026-12-10，191 例均有双验通过记录。2026-12-09 全量复核中 183 例通过，两套检验各通过 1,070 组条件。前端规则入口调整后，2026-12-10 将剩余 8 个 NVIDIA 归约合同全部从正常入口顺序重测，内置检验和 Bench 各通过 40/40。`nvidia_reduce0_117`、`nvidia_reduce2_117`、`nvidia_reduce3_197` 调用默认 `gpt-6.1-sol` 扩充，其他 5 例复用已经保留的能力直接通过。最终扩展摘要 `26ae93684e8f`。报告逐例保留首次通过信息及本轮 Agent 调用记录，其余 183 例沿用前一轮的检验记录。
+- 截至 2026-12-15，195 例均有双验通过记录。最新专项用正式编译器 `47cff7630154` 重跑 8 例，内置检验与 Bench 各通过 42/42 组，均未调用 Agent。8 例包括 32×48 和 64×64 对角转置、普通共享内存转置与拷贝、FasterTransformer 原地 Sigmoid 和 Bias–Tanh，以及 HeCBench 原地 GELU 和向量化 ReLU 梯度。本次专项首次通过时有 4 例调用 Agent。专项之外的 187 例沿用历史检验记录。
 - 本轮 Agent 在扩展区补充了转换运算符的真实定义收集、带块同步的共享内存标量转换、C++ 整数除法、私有标量赋值和复合移位。通过内置验证的候选由正常流程保留到正式编译器。核对确认固定框架、Agent 宿主、知识库、验证器以及 8 份原始 CUDA 与合同未被运行中的 Agent 改写。此前 API 503 造成的中断已通过新会话重试恢复。
 - 前端规则入口调整后的代表复核中，向量加法、在线 Softmax、跨块排他扫描和 `warp1` LayerNorm 均通过内置和 Bench 各 5/5，未调用 Agent。
 - 外部 Bench 遮蔽且不可导入时，真实 `vector_add` 在 CUDA 路径、`vector_mul` 在 CPU 路径分别通过 5/5。无 Bench 的独立 wheel 安装环境已跑通 `describe`、`run` 和 `validate`，共享内存拷贝的编译与单独复验各通过 5/5。
@@ -50,6 +50,11 @@ lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 140 个输入�
 
 ## Agent 接入与自动扩充
 
+- 2026-12-15 最新专项中，32×48 对角转置的 Agent 扩充允许先声明局部索引，再执行有证据的分支赋值，读取时检查是否已初始化。64×64 对角转置复用该扩充直接通过。FasterTransformer 原地 Sigmoid 的扩充按逐项地址、写入归属及成对通道依赖建模，Bias–Tanh 复用这条路径后补充只读缓存加载和半精度成员运算。半精度路径提前接管时暴露了 ReLU 梯度常量声明中的属性节点问题，Agent 核对 AST 后将属性和实际初始化表达式分开，复测通过。正式编译扩展的改动由项目 Agent 完成。
+- Agent 可以按当前能力缺口增减编译扩展。`propose_changes` 支持在同组删除文件、替换实现并同步更新引用，经正常重新编译和内置检验后发布候选。用真实三层 Haar 合同在隔离编译器上验证了删除旧模块、提交等价实现和更新引用的共同变更，内置检验通过 5/5。
+- 2026-12-15 复核实际能力扩充。`simpleTemplates` 的诊断给出不受支持的 `SharedMemory<float>` 局部类型，`cuda_ast` 提供已绑定的 `getPointer()` 函数体及共享内存声明，Agent 循该声明扩充转换。32×48 转置的 Agent 修改把已有静态共享内存分析接回正常管线，64×64 拷贝在修复前编译失败，随后使用同一扩充直接双验通过。
+- Haar 最初生成两个并列的顶层并行循环，在有序执行域准备阶段停止。两套验证器现在返回 `ordered_parallel_owner`，提供循环行号及可用的大小为 1 的输出维度。Intentlift 将这一类生成结果交给 Agent 修复。真实复跑先获得该诊断，随后获得部分写回的语句诊断，最终通过单个外层执行域保留未写入的 InOut 成员并完成双验。
+- 2026-12-11 整理 Agent 实际接收的主知识库、专项材料、工具说明和停止反馈。主知识库明确会话材料、读写权限、工具参数、诊断字段和按状态采取的动作，重复的访存证明与 FP16 转换要求归入对应专项文件。现有约束语义保留。已核对宿主与 MCP broker 的可执行结构，变更只涉及说明字符串。用真实 NVIDIA 归约合同检查知识读取、工具说明、前端规则查看和 AST 分页，`nvidia_reduce0_117` 从正常入口通过内置和 Bench 各 5/5，未调用 Agent。
 - Responses API 是默认入口，默认模型为 `gpt-6.1-sol`，可用 `--model` 或 `OPENAI_MODEL` 覆盖。Responses API、Chat Completions、MiniSWE 和 Codex CLI 均曾完成真实能力扩充及 5/5 组验证。外部 MCP 已通过实际客户端工具调用、真实编译和验证。Claude Code 和 Gemini CLI 已验证官方客户端的参数与 MCP 连接，认证后的模型修复尚待实测。
 - Agent 的 `cuda_ast` 工具对当前输入分页返回真实节点、直接实参与声明绑定，按候选的 CUDA 兼容声明重新解析。已用真实辅助函数调用检验入口和函数定义的索引一致性。Responses 调用网关失败时记录 HTTP 状态，并使用 SDK 的瞬时故障重试。
 - Agent 可通过 Clang 的实际依赖清单分页核对当前 CUDA 头文件，并按匹配文本修改候选扩展。失败诊断保留注册组件和显式回退链。主动报告无进展时先复核同一会话内的可验证下一步。已用真实 FlashAttention、BF16 GEMM 以及跨块扫描分别核对依赖工具与停止诊断。同一次 Clang AST 还保留源文件内联 asm 的原文及原有操作数绑定，已用跨块扫描中的 warp lane 查询核对。

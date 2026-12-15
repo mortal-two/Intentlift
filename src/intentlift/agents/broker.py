@@ -49,8 +49,8 @@ class ToolBroker:
         if request.get('method') == 'list':
             return TOOLS
         if request.get('method') == 'instructions':
-            return ('Use the compiler rules provided by the CLI. '
-                    'Retrieve them with read_file("knowledge/compiler.md") when needed.')
+            return ('Follow the compiler instructions supplied by the CLI. '
+                    'Read the same instructions with read_file(path="knowledge/compiler.md") when needed.')
         require(request.get('method') == 'call', 'unknown broker method', 'agent_protocol_failure')
         return self.host.invoke(request['name'], request.get('arguments', {}))
 

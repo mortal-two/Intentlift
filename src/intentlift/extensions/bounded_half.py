@@ -36,17 +36,17 @@ def binop(op, a, b): return {'op': 'binary', 'spelling': op, 'args': [a, b]}
 def capture_half(parsed, context, registry):
     c = parsed['contract']; abi = c['parameters']; fn = parsed['function']
     ps = [x for x in children(fn) if x.get('kind') == 'ParmVarDecl']
-    outs = [i for i, a in enumerate(abi) if a['mode'] == 'output']
+    outs = [i for i, a in enumerate(abi) if a['mode'] in {'output', 'inout'}]
     if (not abi or len(ps) != len(abi) or len(outs) != 1 or
-        any(a['dtype'] != 'f16' or a['mode'] not in {'input', 'output'} for a in abi)):
+        any(a['dtype'] != 'f16' or a['mode'] not in {'input', 'output', 'inout'} for a in abi)):
         return None
     for p, a in zip(ps, abi):
-        if (ty(p) not in {'half *', '__half *'} or p.get('name') != a['name'] or
-            (a['mode'] == 'output' and (qual_type(p) or '').startswith('const ')) or
+        if (ty(p) not in {'half *', '__half *', 'half2 *', '__half2 *'} or p.get('name') != a['name'] or
+            (a['mode'] in {'output', 'inout'} and (qual_type(p) or '').startswith('const ')) or
             not 1 <= len(a['shape']) <= 2 or any(type(d) is not int or d <= 0 for d in a['shape'])):
             return None
     body = next((x for x in children(fn) if x.get('kind') == 'CompoundStmt'), None)
-    if body is None or not any(x.get('kind') in {'ForStmt', 'WhileStmt'} for x in walk(body)):
+    if body is None:
         return None
     grid, block = c['grid'], c['block']; out = outs[0]; shape = tuple(abi[out]['shape']); n = math.prod(shape)
     need(c['shared_mem'] == 0 and grid[1:] == [1, 1] and block[1:] == [1, 1]
@@ -54,11 +54,11 @@ def capture_half(parsed, context, registry):
          and math.prod(grid) * math.prod(block) <= 65536 and n <= 4096,
          'bounded half launch exceeds proof bounds')
     bindings = {p['id']: i for i, p in enumerate(ps)}
-    writes = {}; budget = [0]
+    writes = {}; budget = [0]; read_owners = {}; write_owners = {}
     constants = parsed.get('constants', {})
 
     def thread(bx, lane):
-        env = {}; local = {}
+        env = {}; local = {}; call_stack = []
         launch = {'blockIdx': (bx, 0, 0), 'threadIdx': (lane, 0, 0), 'blockDim': tuple(block), 'gridDim': tuple(grid)}
         def ptr(v): return isinstance(v, dict) and v.get('ptr') is True
         def integer(x):
@@ -87,13 +87,17 @@ def capture_half(parsed, context, registry):
             need(width(x) == w and off >= 0 and off + w <= extent and off % w == 0,
                  'packed memory address or lane width invalid', address=off, lanes=w, extent=extent)
             if p['space'] == 'global':
-                need(abi[s]['mode'] == ('output' if writing else 'input'), 'memory effect violates independent ABI', slot=s)
+                need(abi[s]['mode'] in ({'output', 'inout'} if writing else {'input', 'inout'}), 'memory effect violates ABI', slot=s)
             return p
         def load(x):
             p = access(x); s, off, w = p['slot'], p['offset'], p['width']
             if p['space'] == 'private':
                 vs = tuple(local[s][off:off+w]); need(all(v is not None for v in vs), 'read of uninitialized private lane')
             else:
+                for i in range(w):
+                    if abi[s]['mode'] == 'inout':
+                        need(off+i not in writes, 'inout read follows store', address=off+i)
+                        read_owners.setdefault((s, off+i), set()).add((bx, lane))
                 vs = tuple({'op': 'address_read', 'slot': s, 'address': off+i} for i in range(w))
             return vs[0] if w == 1 else vs
         def value(x):
@@ -106,6 +110,9 @@ def capture_half(parsed, context, registry):
                     need(t == ty(cs[0]) or (width(x) == width(cs[0]) and width(x) in {1, 2}) or ck in {'ConstructorConversion', 'UserDefinedConversion'},
                          'non-equivalent wrapper', cast_kind=ck, source_type=ty(cs[0]), result_type=t)
                     return v
+                if ck == 'NullToPointer':
+                    need(v is None and pw(x) > 0, 'unsupported null pointer conversion')
+                    return None
                 if ck == 'IntegralCast':
                     need(type(v) in {int, bool}, 'noninteger integral cast'); return checked(int(v) % (1 << 32) if t == 'unsigned int' else int(v), t)
                 if ck == 'IntegralToFloating':
@@ -115,19 +122,21 @@ def capture_half(parsed, context, registry):
                          'unsupported packed transport cast', cast_kind=ck, source_type=ty(cs[0]), result_type=t)
                     return {**v, 'width': pw(x)}
                 need(False, 'unsupported half conversion', cast_kind=ck, source_type=ty(cs[0]), result_type=t)
+            if k == 'CXXNullPtrLiteralExpr': return None
             if k == 'IntegerLiteral': return checked(int(x['value']), t)
             if k == 'FloatingLiteral':
                 need(t == 'float' and math.isfinite(float(x['value'])), 'expected finite f32 literal'); return lit(x['value'])
             if k == 'DeclRefExpr':
                 key = x.get('referencedDecl', {}).get('id')
-                if key in bindings: return {'ptr': True, 'space': 'global', 'slot': bindings[key], 'offset': 0, 'width': 1}
+                if key in bindings: return {'ptr': True, 'space': 'global', 'slot': bindings[key], 'offset': 0, 'width': pw(ps[bindings[key]])}
                 if key in local:
                     need(all(v is not None for v in local[key]), 'uninitialized packed transport'); return tuple(local[key])
                 if key in env: return env[key]
                 d = constants.get(key)
-                need(d is not None and ty(d) in {'int', 'unsigned int'} and (qual_type(d) or '').startswith('const ') and len(children(d)) == 1,
+                init = [z for z in children(d) if not z.get('kind', '').endswith('Attr')] if d is not None else []
+                need(d is not None and ty(d) in {'int', 'unsigned int'} and (qual_type(d) or '').startswith('const ') and len(init) == 1,
                      'unbound or nonconstant declaration', declaration=key)
-                return checked(integer(children(d)[0]), ty(d))
+                return checked(integer(init[0]), ty(d))
             if k == 'PseudoObjectExpr':
                 refs = {(z.get('referencedDecl', {}).get('name'), qual_type(z)) for z in walk(x) if z.get('kind') == 'DeclRefExpr'}
                 names = {z.get('name') for z in walk(x) if z.get('kind') == 'MemberExpr'}
@@ -136,12 +145,27 @@ def capture_half(parsed, context, registry):
                 need(name in launch and dtype == 'const __cuda_builtin_' + name + '_t' and axis in {'__fetch_builtin_x', '__fetch_builtin_y', '__fetch_builtin_z'}, 'unbound launch builtin')
                 return launch[name]['xyz'.index(axis[-1])]
             if k == 'UnaryOperator' and x.get('opcode') == '&':
-                need(len(cs) == 1 and cs[0].get('kind') == 'DeclRefExpr', 'unsupported private address')
+                need(len(cs) == 1, 'address arity')
+                if cs[0].get('kind') == 'ArraySubscriptExpr':
+                    p = location(cs[0])
+                    need(pw(x) == p['width'], 'address lane width mismatch')
+                    return p
+                need(cs[0].get('kind') == 'DeclRefExpr', 'unsupported private address')
                 key = cs[0].get('referencedDecl', {}).get('id')
                 need(key in local and pw(x) == len(local[key]), 'address must refer to packed private object')
                 return {'ptr': True, 'space': 'private', 'slot': key, 'offset': 0, 'width': pw(x)}
+            if k == 'MemberExpr':
+                need(len(cs) == 1 and (ty(cs[0]) == 'float2' and t == 'float' or width(cs[0]) == 2 and width(x) == 1) and x.get('name') in {'x', 'y'} and not x.get('isArrow'), 'unsupported vector member')
+                v = value(cs[0]); need(isinstance(v, tuple) and len(v) == 2, 'vector member width')
+                return v['xy'.index(x['name'])]
+            if k == 'UnaryOperator' and x.get('opcode') == '-':
+                need(len(cs) == 1 and t == ty(cs[0]) == 'float', 'unsupported negation')
+                return binop('-', lit(-0.0), value(cs[0]))
             if k == 'CXXConstructExpr':
                 sig = x.get('ctorType', {}).get('qualType', '')
+                if t == 'float2':
+                    need(sig == 'void (const float2 &) noexcept' and len(cs) == 1 and ty(cs[0]) == 'float2', 'unsupported float2 copy')
+                    return value(cs[0])
                 if t == 'float4':
                     need(sig in {'void () noexcept', 'void (const float4 &) noexcept'} and len(cs) == (0 if sig == 'void () noexcept' else 1), 'unsupported transport constructor', signature=sig)
                     return tuple([None] * 8) if not cs else value(cs[0])
@@ -159,8 +183,39 @@ def capture_half(parsed, context, registry):
                 need(len(cs) == 3 and t == 'float', 'unsupported conditional value')
                 cond = value(cs[0])
                 return value(cs[1] if cond else cs[2]) if type(cond) in {bool, int} else {'op': 'select', 'args': [cond, value(cs[1]), value(cs[2])]}
+            if k == 'CXXOperatorCallExpr':
+                f, args = callee(x); d = callee_declaration(f)
+                need(d['name'] == 'operator+' and qual_type(d) == '__half2 (const __half2 &, const __half2 &)' and width(x) == 2 and len(args) == 2 and all(width(a) == 2 for a in args), 'unsupported half value operator', signature=qual_type(d))
+                a, b = map(value, args)
+                need(isinstance(a, tuple) and isinstance(b, tuple) and len(a) == len(b) == 2, 'half operator lane arity')
+                return tuple(cast('f16', binop('+', cast('f32', u), cast('f32', v))) for u, v in zip(a, b))
             if k == 'CallExpr':
                 f, args = callee(x); d = callee_declaration(f); name = d['name']; sig = qual_type(d)
+                helper = parsed.get('device_functions', {}).get(d.get('id'))
+                if helper is not None:
+                    params = [z for z in children(helper) if z.get('kind') == 'ParmVarDecl']
+                    body_nodes = [z for z in children(helper) if z.get('kind') == 'CompoundStmt']
+                    need(d['id'] not in call_stack and len(call_stack) < 16 and len(params) == len(args) and all(ty(p) == ty(a) and not pw(p) for p, a in zip(params, args)) and len(body_nodes) == 1, 'unsupported value helper ABI')
+                    stmts = children(body_nodes[0])
+                    need(len(stmts) == 1 and stmts[0].get('kind') == 'ReturnStmt' and len(children(stmts[0])) == 1 and (ty(children(stmts[0])[0]) == t or width(x) in {1, 2} and width(children(stmts[0])[0]) == width(x)), 'helper must return a single typed expression')
+                    vals = [value(a) for a in args]; saved = dict(env)
+                    call_stack.append(d['id']); env.update({p['id']: v for p, v in zip(params, vals)})
+                    try: return value(children(stmts[0])[0])
+                    finally:
+                        env.clear(); env.update(saved); call_stack.pop()
+                if name in {'__half22float2', '__float22half2_rn'}:
+                    wide = name == '__half22float2'
+                    need(len(args) == 1 and sig == ('float2 (const __half2)' if wide else '__half2 (const float2)') and (width(args[0]) == 2 and t == 'float2' if wide else ty(args[0]) == 'float2' and width(x) == 2), 'packed conversion signature', signature=sig)
+                    v = value(args[0]); need(isinstance(v, tuple) and len(v) == 2, 'packed conversion arity')
+                    return tuple(cast('f32' if wide else 'f16', z) for z in v)
+                if name == '__ldg':
+                    need(sig in {'__half2 (const __half2 *const)', '__half (const __half *const)'} and len(args) == 1 and pw(args[0]) == width(x), 'unsupported cached half load signature', signature=sig)
+                    p = value(args[0])
+                    need(ptr(p) and p['space'] == 'global' and abi[p['slot']]['mode'] == 'input', 'cached load requires read-only global binding')
+                    return load({'kind': 'UnaryOperator', 'opcode': '*', 'type': x['type'], 'inner': [args[0]]})
+                if name in {'exp', 'expf', 'tanhf'}:
+                    need(sig == 'float (float)' and len(args) == 1 and ty(args[0]) == t == 'float', 'unsupported exponential signature')
+                    return {'op': 'math', 'name': 'tanh' if name == 'tanhf' else 'exp', 'args': [value(args[0])]}
                 if name == '__float2half2_rn':
                     need(sig == '__half2 (const float)' and t == '__half2' and len(args) == 1 and ty(args[0]) == 'float', 'unsupported broadcast signature', signature=sig)
                     v = cast('f16', value(args[0])); return (v, v)
@@ -178,6 +233,12 @@ def capture_half(parsed, context, registry):
                     need(type(a) in {bool, int}, 'floating-dependent control unsupported')
                     return bool(integer(cs[1])) if (a if op == '&&' else not a) else bool(a)
                 b = value(cs[1])
+                if op in {'==', '!='} and (a is None or b is None):
+                    other = b if a is None else a
+                    need(other is None or ptr(other) and other['space'] in {'global', 'private'}, 'unproved null comparison')
+                    # Positive shaped ABI views and private objects are non-null.
+                    equal = other is None
+                    return equal if op == '==' else not equal
                 if ptr(a) and op in {'+', '-'}:
                     need(type(b) is int and pw(x) == a['width'], 'unsupported pointer offset')
                     return {**a, 'offset': a['offset'] + (b if op == '+' else -b) * a['width']}
@@ -187,10 +248,16 @@ def capture_half(parsed, context, registry):
                     need(op not in {'/', '%'} or a >= 0 and b > 0, 'division requires nonnegative operands')
                     need(op not in {'<<', '>>'} or a >= 0 and 0 <= b < 32, 'invalid shift')
                     return checked(a // b if op == '/' else INDEX_OPERATORS[op](a, b), t)
-                need(op in {'+', '*', '-', '>', '<', '>=', '<=', '==', '!='} and all(ty(z) == 'float' for z in cs) and t in {'float', 'bool'}, 'unsupported scalar arithmetic', opcode=op, operand_types=[ty(z) for z in cs])
+                need(op in {'+', '*', '-', '/', '>', '<', '>=', '<=', '==', '!='} and all(ty(z) == 'float' for z in cs) and t in {'float', 'bool'}, 'unsupported scalar arithmetic', opcode=op, operand_types=[ty(z) for z in cs])
                 return binop(op, a, b)
             need(False, 'unsupported bounded half expression', node_kind=k, dtype=t)
         def assign(dst, rhs):
+            if dst.get('kind') == 'MemberExpr':
+                cs = children(dst)
+                need(len(cs) == 1 and cs[0].get('kind') == 'DeclRefExpr' and (ty(cs[0]) == 'float2' and ty(dst) == 'float' or width(cs[0]) == 2 and width(dst) == 1) and dst.get('name') in {'x', 'y'} and not dst.get('isArrow'), 'unsupported vector member assignment')
+                key = cs[0].get('referencedDecl', {}).get('id'); v = env.get(key)
+                need(isinstance(v, tuple) and len(v) == 2, 'unbound vector member')
+                v = list(v); v['xy'.index(dst['name'])] = rhs; env[key] = tuple(v); return
             if dst.get('kind') == 'DeclRefExpr':
                 key = dst.get('referencedDecl', {}).get('id')
                 if key in env: env[key] = rhs; return
@@ -203,16 +270,18 @@ def capture_half(parsed, context, registry):
             for i, v in enumerate(vs):
                 pos = off+i
                 need(s == out and pos not in writes, 'half member has multiple owners', slot=s, address=pos)
-                writes[pos] = v
+                writes[pos] = v; write_owners[s, pos] = (bx, lane)
         def statement(x):
             budget[0] += 1; need(budget[0] <= 2000000, 'bounded interpretation budget exceeded')
             k = x.get('kind'); cs = children(x)
+            if k == 'ExprWithCleanups':
+                need(len(cs) == 1, 'statement cleanup arity'); statement(cs[0]); return
             if k == 'CompoundStmt':
                 for z in cs: statement(z)
                 return
             if k == 'DeclStmt':
                 for d in cs:
-                    need(d.get('kind') == 'VarDecl' and not d.get('storageClass') and len(children(d)) == 1 and (ty(d) in {'int', 'unsigned int', 'float'} or width(d) or pw(d)), 'unsupported automatic local', dtype=ty(d))
+                    need(d.get('kind') == 'VarDecl' and not d.get('storageClass') and len(children(d)) == 1 and (ty(d) in {'int', 'unsigned int', 'float', 'float2'} or width(d) or pw(d)), 'unsupported automatic local', dtype=ty(d))
                     v = value(children(d)[0])
                     if ty(d) == 'float4':
                         need(isinstance(v, tuple) and len(v) == 8, 'transport initialization width'); local[d['id']] = list(v)
@@ -243,17 +312,23 @@ def capture_half(parsed, context, registry):
                 assign(cs[0], value(cs[1])); return
             if k == 'CXXOperatorCallExpr':
                 f, args = callee(x); d = callee_declaration(f)
-                need(d['name'] == 'operator=' and len(args) == 2 and width(args[0]) == width(args[1]) and qual_type(d) in {'__half2 &(const __half2 &)', '__half &(const __half &) noexcept', '__half &(const __half &)', 'float4 &(const float4 &) noexcept'}, 'unsupported assignment signature', signature=qual_type(d))
+                if d['name'] == 'operator=' and qual_type(d) == '__half &(const float)' and len(args) == 2:
+                    need(width(args[0]) == 1 and ty(args[1]) == 'float', 'unsupported float to half assignment')
+                    assign(args[0], cast('f16', value(args[1]))); return
+                need(d['name'] == 'operator=' and len(args) == 2 and width(args[0]) == width(args[1]) and qual_type(d) in {'__half2 &(const __half2 &)', '__half2 &(const __half2 &&)', '__half &(const __half &) noexcept', '__half &(const __half &)', 'float4 &(const float4 &) noexcept'}, 'unsupported assignment signature', signature=qual_type(d))
                 assign(args[0], value(args[1])); return
             need(False, 'unsupported bounded statement', node_kind=k)
         statement(body)
     for bx in range(grid[0]):
         for lane in range(block[0]): thread(bx, lane)
     need(sorted(writes) == list(range(n)), 'half writes do not cover output exactly once', expected=n, actual=len(writes))
+    for key, owners in read_owners.items():
+        need(owners == {write_owners.get(key)}, 'inout access has different owners', slot=key[0], address=key[1])
     def normalize(v, pos):
         need(isinstance(v, dict) and 'op' in v, 'invalid stored member expression')
         if v['op'] == 'address_read':
             s = v['slot']; addr = v['address']
+            need(abi[s]['mode'] != 'inout' or addr == pos, 'inout scalar dependency is not independent', slot=s, address=addr, output=pos)
             if tuple(abi[s]['shape']) == shape and addr == pos: return {'op': 'read', 'slot': s, 'axes': tuple(range(len(shape)))}
             coords = []
             for d in reversed(abi[s]['shape']): coords.append(addr % d); addr //= d
@@ -294,11 +369,12 @@ def emit(program, context, registry):
         if op == 'fixed_read': return f"arg{x['slot']}[{', '.join(str(a) for a in x['coordinates'])}]"
         if op == 'literal': return f"I.f32({x['value']!r})"
         if op == 'cast': return f"I.cast({render(x['args'][0])}, I.{x['dtype']})"
+        if op == 'math': return f"I.{x['name']}({render(x['args'][0])})"
         if op == 'select':
             c, a, b = map(render, x['args']); return f'({a} if {c} else {b})'
         need(op == 'binary' and len(x['args']) == 2, 'invalid proved expression')
         a, b = map(render, x['args']); return f"({a} {x['spelling']} {b})"
-    directions = {'input': 'In', 'output': 'Out'}
+    directions = {'input': 'In', 'output': 'Out', 'inout': 'InOut'}
     annotations = ', '.join(f"arg{i}: I.{directions[p['mode']]}[I.{p['dtype']}, {tuple(p['shape'])}]" for i, p in enumerate(program['parameters']))
     text = select_ranges(linear, [(r['end'], render(r['value'])) for r in e['runs']])
     out = f"arg{program['store']}"
