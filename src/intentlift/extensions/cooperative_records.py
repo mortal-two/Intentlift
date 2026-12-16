@@ -1,8 +1,4 @@
-"""Compose bounded scalar SIMT execution, aggregate values and SDK collectives.
-
-No operator formula is recognized: all scalar arithmetic comes from the AST.
-The bounded executor proves concrete addresses before row-coordinate factoring.
-"""
+"""Bounded scalar SIMT, aggregate values and SDK collectives."""
 import copy
 import itertools
 import math
@@ -133,10 +129,17 @@ class Executor:
 
     def expr(self, n, e):
         n = self.peel(n); k = n.get('kind'); ty = qual_type(n); cs = children(n)
+        if k == 'CXXFunctionalCastExpr':
+            need(n.get('castKind') == 'NoOp' and len(cs) == 1 and dtype(n) == dtype(cs[0]), 'nonequivalent functional cast')
+            return self.expr(cs[0], e)
         if k in {'ImplicitCastExpr', 'CXXStaticCastExpr'}:
             need(len(cs) == 1, 'unsupported cast operands', node_kind=k)
             ck = n.get('castKind')
             if ck in {'LValueToRValue', 'NoOp'}: return self.expr(cs[0], e)
+            if ck == 'IntegralToFloating':
+                v = self.expr(cs[0], e)
+                need(type(v) == int and ty == 'float' and abs(v) <= 2**24, 'inexact scalar integer conversion')
+                return self.node('literal', float(v))
             if ck == 'IntegralCast':
                 v = self.expr(cs[0], e)
                 need(type(v) == int and ty in {'int', 'unsigned int'}, 'nonintegral schedule cast')
@@ -175,6 +178,9 @@ class Executor:
                 v = copy.deepcopy(self.expr(args[1], e)); self.assign(args[0], v, e); return v
             if decl['id'] in self.functions:
                 return self.function(decl['id'], [self.expr(a, e) for a in args], e)
+            if name == 'max':
+                need(sig == 'float (const float, const float)' and len(args) == 2 and all(qual_type(a) == 'float' for a in args), 'unsupported max signature')
+                return self.node('maximum_num', *(self.expr(a, e) for a in args))
             if name == '__builtin_inff':
                 need(not args and ty == 'float' and sig in {'float () noexcept', 'float ()'}, 'invalid infinity builtin')
                 return self.node('literal', math.inf)
@@ -204,6 +210,10 @@ class Executor:
             need(isinstance(v, dict) and set(v) == {f['id'] for f in fs}, 'record copy type mismatch')
             return copy.deepcopy(v)
         if k == 'InitListExpr':
+            m = re.fullmatch(r'cooperative_groups::__v1::(plus|greater)<float>', dtype(n))
+            if m:
+                need(not cs or m[1] == 'plus' and all(x.get('kind') == 'InitListExpr' for c in cs for x in walk(c)), 'nonempty collective functor')
+                return ('sdk_op', m[1])
             fs = self.fields(ty); need(len(fs) == len(cs), 'aggregate initializer arity')
             return {f['id']: self.expr(v, e) for f, v in zip(fs, cs)}
         if k == 'MemberExpr':
@@ -278,6 +288,10 @@ class Executor:
                 need(iteration < 4096, 'bounded scalar loop exceeded')
                 self.stmt(cs[4], e); self.stmt(cs[3], e)
         elif k == 'CompoundAssignOperator':
+            if n.get('opcode') == '+=' and qual_type(n) == 'float':
+                need(all(qual_type(x) == 'float' for x in cs), 'mixed floating update')
+                a, b = [self.expr(x, e) for x in cs]
+                self.assign(cs[0], self.node('+', a, b), e); return
             need(n.get('opcode') == '+=' and qual_type(n) == 'int', 'unsupported loop increment')
             a, b = [self.expr(x, e) for x in cs]
             need(type(a) == type(b) == int and -(1 << 31) <= a + b < (1 << 31), 'invalid integer update')
@@ -291,12 +305,20 @@ class Executor:
         vals = {}; keys = {}
         for tid, e in envs.items():
             need(self.expr(args[0], e) == ('group', 32), 'collective group mismatch')
-            f = self.expr(args[2], e); need(isinstance(f, tuple) and f[0] == 'fn', 'collective requires bound function value')
+            f = self.expr(args[2], e); need(isinstance(f, tuple) and f[0] in {'fn', 'sdk_op'}, 'collective requires bound function value')
             keys[tid] = f[1]; vals[tid] = copy.deepcopy(self.expr(args[1], e))
         for base in sorted({t // 32 * 32 for t in envs}):
             lanes = range(base, base + 32)
             need(all(t in vals for t in lanes) and len({keys[t] for t in lanes}) == 1, 'divergent collective participation')
             key = keys[base]
+            if key in {'plus', 'greater'}:
+                need(qual_type(args[1]) == 'float' and all(isinstance(vals[t], tuple) and vals[t][0] == 'v' for t in lanes), 'SDK reduction requires f32 values')
+                for offset in (16, 8, 4, 2, 1):
+                    old = dict(vals)
+                    for t in lanes:
+                        a, b = old[t], old[base + ((t-base) ^ offset)]
+                        vals[t] = self.node('+', a, b) if key == 'plus' else self.select(self.node('<', a, b), b, a)
+                continue
             fn = self.functions.get(key); need(fn is not None, 'collective function body unavailable')
             ps = [p for p in children(fn) if p.get('kind') == 'ParmVarDecl']
             need(len(ps) == 2 and qual_type(ps[0]) == qual_type(ps[1]) and qual_type(ps[0]) in self.records and all(isinstance(vals[t], dict) for t in lanes), 'collective scalar/record signature mismatch')
@@ -314,9 +336,11 @@ class Executor:
             for s in children(body(self.p['function'])):
                 active = {t: e for t, e in envs.items() if '_return' not in e}
                 if not active: break
-                # Collective declarations are evaluated simultaneously, not lane by lane.
                 d = children(s)[0] if s.get('kind') == 'DeclStmt' and len(children(s)) == 1 else None
-                x = self.peel(children(d)[0]) if d and d.get('kind') == 'VarDecl' and len(children(d)) == 1 else None
+                x = self.peel(children(d)[0]) if d and d.get('kind') == 'VarDecl' and len(children(d)) == 1 else self.peel(s)
+                target = None
+                if x.get('kind') == 'BinaryOperator' and x.get('opcode') == '=':
+                    target = children(x)[0]; x = self.peel(children(x)[1])
                 is_reduce = False
                 if x and x.get('kind') == 'CallExpr':
                     f = children(x)[0]
@@ -324,7 +348,9 @@ class Executor:
                         is_reduce = children(f)[0].get('referencedDecl', {}).get('name') == 'reduce'
                 if is_reduce:
                     vs = self.collective(x, active)
-                    for t, e in active.items(): e[d['id']] = vs[t]
+                    for t, e in active.items():
+                        if target is not None: self.assign(target, vs[t], e)
+                        else: e[d['id']] = vs[t]
                 else:
                     for e in active.values(): self.stmt(s, e)
 
@@ -332,7 +358,6 @@ class Executor:
 def capture(parsed, context, registry):
     abi = parsed['contract']['parameters']; fn = parsed['function']
     ps = [p for p in children(fn) if p.get('kind') == 'ParmVarDecl']
-    # Check ABI before touching any positional slots or control-flow children.
     if len(ps) != len(abi) or not abi or any(a['dtype'] != 'f32' or a['mode'] not in {'input', 'output'} or len(a['shape']) != 2 for a in abi): return None
     if sum(a['mode'] == 'output' for a in abi) != 1 or not any(a['mode'] == 'input' for a in abi): return None
     if any(qual_type(p).replace('__restrict', '').strip() != ('const float *' if a['mode'] == 'input' else 'float *') for p, a in zip(ps, abi)): return None
@@ -340,12 +365,10 @@ def capture(parsed, context, registry):
     c = parsed['contract']; grid = c['grid']; block = c['block']
     need(len(grid) == len(block) == 3 and block[1:] == [1, 1] and all(type(x) == int and x > 0 for x in grid + block) and math.prod(grid) * math.prod(block) <= 8192 and block[0] <= 1024 and c['shared_mem'] == 0, 'collective launch outside bounded proof')
     out = next(i for i, a in enumerate(abi) if a['mode'] == 'output'); shape = abi[out]['shape']
-    need(all(a['shape'] == shape for a in abi) and math.prod(shape) <= 8192, 'row factoring requires equal bounded view shapes')
+    need(all(a['shape'] == shape for a in abi) and math.prod(shape) <= 65536, 'row factoring requires equal bounded view shapes')
     ex = Executor(parsed); ex.run()
     expected = {(out, i) for i in range(math.prod(shape))}
     need(set(ex.writes) == expected, 'complete launch does not write output exactly once', expected=len(expected), actual=len(ex.writes))
-    # Rebuild a hash-consed DAG after proving each read's row relative to each
-    # output. This compares actual expressions for every row, not just addresses.
     normalized = []; intern = {}; memo = {}
     def norm(v, row):
         need(isinstance(v, tuple) and v[0] == 'v', 'output contains nonscalar value')
@@ -381,6 +404,7 @@ def emit(program):
             x = xs[0]; text = ('I.inf' if x > 0 else '-I.inf') if math.isinf(x) else f'I.f32({x!r})'
         elif op == 'read': text = f'arg{xs[0]}[row, {xs[1]}]'
         elif op == 'select': text = f'({ref(xs[1])} if {ref(xs[0])} else {ref(xs[2])})'
+        elif op == 'maximum_num': text = f'I.maximum_num({ref(xs[0])}, {ref(xs[1])})'
         elif op == 'neg': text = '-' + ref(xs[0])
         elif op in {'exp', 'exp2', 'log2'}: text = f'I.{op}({ref(xs[0])})'
         else: text = f'({ref(xs[0])} {op} {ref(xs[1])})'
@@ -391,6 +415,9 @@ def emit(program):
 
 
 def dispatch(parsed, context, registry):
+    from . import _cub_scalar
+    cub = _cub_scalar.capture(parsed, context, registry)
+    if cub is not None: return cub
     candidate = capture(parsed, context, registry)
     return candidate if candidate is not None else cooperative_literals.capture(parsed, context, registry)
 

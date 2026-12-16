@@ -40,7 +40,7 @@ def capture_f32(parsed,context,registry):
     if c['shared_mem'] != 0:
         return registry.decline('Dynamic shared storage requires block-synchronous lowering')
     grid,block=c['grid'],c['block'];out=outs[0];shape=tuple(abi[out]['shape']);n=math.prod(shape)
-    need(c['shared_mem']==0 and len(grid)==len(block)==3 and all(type(z) is int and 0<z<=1024 for z in grid+block) and math.prod(grid)*math.prod(block)<=65536 and n<=4096,'f32 finite launch proof bound')
+    need(c['shared_mem']==0 and len(grid)==len(block)==3 and all(type(z) is int and 0<z<=1024 for z in grid+block) and math.prod(grid)*math.prod(block)<=65536 and n<=65536,'f32 finite launch proof bound')
     ids={p['id']:i for i,p in enumerate(ps)};writes={};owners={};readers={};nodes=[];intern={};budget=[0]
     def node(op,*args):
         key=(op,*args)
