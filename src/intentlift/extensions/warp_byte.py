@@ -188,6 +188,12 @@ def capture_warp(parsed, registry):
 
 
 def capture(parsed,context,registry):
+    from . import cooperative_records
+    result = registry.run_component(cooperative_records.capture, parsed, context, registry)
+    if result is not None: return result
+    from . import bounded_f32
+    result = registry.run_component(bounded_f32.capture_f32, parsed, context, registry)
+    if result is not None: return result
     from .integer_members import capture_integer
     from . import bounded_half
     result = registry.run_component(bounded_half.capture_half, parsed, context, registry)
@@ -212,6 +218,12 @@ def capture(parsed,context,registry):
 
 def emit(program,context,registry):
     e=program['expression']
+    if e['op']=='cooperative_record_members':
+        from . import cooperative_records
+        return registry.run_component(cooperative_records.emit, program)
+    if e['op']=='finite_f32':
+        from . import bounded_f32
+        return registry.run_component(bounded_f32.emit, program, context, registry)
     if e['op']=='bounded_half':
         from . import bounded_half
         return registry.run_component(bounded_half.emit, program, context, registry)

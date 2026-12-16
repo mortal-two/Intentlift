@@ -39,6 +39,23 @@ def index(n,env):
         return v
     return integer_expr(n,env)
 
+def f32_zero(n):
+    """Prove a positive f32 zero initializer without erasing numeric casts.
+
+    Integer-to-float is exact for zero; it is not an index conversion.
+    """
+    check(qual_type(n)=='float','expected f32 initializer')
+    while n.get('kind') in ('ParenExpr','ConstantExpr'):
+        check(len(children(n))==1,'initializer wrapper arity')
+        n=children(n)[0]
+    if n.get('kind') in ('ImplicitCastExpr','CStyleCastExpr'):
+        check(n.get('castKind')=='IntegralToFloating' and len(children(n))==1,'unsupported f32 initializer conversion')
+        operand=un(children(n)[0])
+        check(qual_type(operand) in ('int','unsigned int') and operand.get('kind')=='IntegerLiteral' and int(operand['value'])==0,'initializer must convert integer zero exactly')
+    else:
+        check(n.get('kind')=='FloatingLiteral' and float(n['value'])==0.0 and not str(n['value']).startswith('-'),'initializer must be positive f32 zero')
+    return True
+
 def addr(n,env):
     n=un(n)
     check(n['kind']=='ArraySubscriptExpr' and len(children(n))==2,'expected direct subscript')
@@ -114,7 +131,7 @@ def capture(parsed,context,registry):
                 sources={}
                 while k<limit:
                     t=dict(e);t[lane['id']]=k
-                    check(index(children(summ)[0],t)==0,'lane sum must start at zero')
+                    check(f32_zero(children(summ)[0]),'lane sum must start at zero')
                     q=index(children(pos)[0],t);bound=index(pr,t);jump=index(pi,t)
                     check(q==v*width+k and bound==(v+1)*width and jump==capacity,'data loop bounds')
                     seq=[]
