@@ -59,7 +59,7 @@ def publish_extensions(root, candidate, baseline, validated):
     root, candidate = Path(root), Path(candidate)
     with extension_lock(root, exclusive=True):
         require(fingerprint(root) == baseline, 'official compiler changed during candidate iteration',
-                'boundary_required')
+                'boundary_required', diagnostic_code='compiler_baseline_changed')
         require(fingerprint(candidate) == validated, 'candidate changed after compilation',
                 'boundary_required')
         if validated == baseline:

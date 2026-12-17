@@ -30,7 +30,9 @@ class ChatCompletionsBackend:
             response = self.client.chat.completions.create(model=self.model, messages=messages,
                                                            tools=tools, parallel_tool_calls=False)
         except OpenAIError as exc:
-            raise LiftError('api_failure', 'Chat Completions request failed: ' + type(exc).__name__, api_calls=self.calls) from None
+            raise LiftError('api_failure', 'Chat Completions request failed: ' + type(exc).__name__,
+                            api_calls=self.calls, api_error=type(exc).__name__,
+                            http_status=getattr(exc, 'status_code', None)) from None
         require(response.choices and response.choices[0].finish_reason in {'stop', 'tool_calls'},
                 'Chat completion is incomplete or rejected', 'api_failure')
         message = response.choices[0].message

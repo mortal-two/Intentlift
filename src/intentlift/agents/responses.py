@@ -29,7 +29,8 @@ class ResponsesBackend:
                     tools=TOOLS, parallel_tool_calls=False, input=self.history, **self.options)
         except OpenAIError as exc:
             raise LiftError('api_failure', 'Responses request failed: ' + type(exc).__name__,
-                            api_calls=self.calls, http_status=getattr(exc, 'status_code', None)) from None
+                            api_calls=self.calls, api_error=type(exc).__name__,
+                            http_status=getattr(exc, 'status_code', None)) from None
         require(response.status == 'completed', 'Responses completion is incomplete', 'api_failure')
         self.history.extend(item.model_dump(exclude_none=True) for item in response.output)
         calls = tuple(ToolCall(item.call_id, item.name, arguments(item.arguments))

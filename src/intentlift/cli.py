@@ -4,10 +4,10 @@ from pathlib import Path
 import shutil
 import sys
 import tempfile
-from .agents.host import AgentHost, REPAIR_KINDS
 from .agents.config import BACKENDS, catalog
 from .agents.context import prepare_request
-from .core.errors import LiftError, with_compiler_route
+from .agents.retry import run_with_retries
+from .core.errors import LiftError
 from .core.sandbox import CODE_ROOTS, EXTENSIONS, compiler_worker
 from .validation.runtime import RuntimeValidator, add_input_arguments
 
@@ -28,8 +28,7 @@ def main():
     args = parser.parse_args()
     work = None
     temporary = None
-    dsl = None
-    agent_invoked = False
+    agent_status = {}
     try:
         if args.action == 'inspect':
             result = compiler_worker({'action': 'inspect', 'extension_root': str(EXTENSIONS)})
@@ -53,17 +52,11 @@ def main():
                 result = validator.validate(args.dsl, work / 'validation')
             else:
                 request = {**prepare_request(validator, args.clang, args.cuda_path), 'extension_root': str(EXTENSIONS)}
-                result = compiler_worker(request, diagnose_source=True)
-                compiled_from = result['compiler_sha256']
+                result = run_with_retries(request, validator, work, args.model, args.agent_backend)
+                agent_status = {key: result[key] for key in ('agent_invoked', 'agent_attempts', 'agent_backend')
+                                if key in result}
                 if result.get('ok'):
-                    dsl = work / 'generated.intent.py'
-                    dsl.write_text(result['dsl'])
-                    result = with_compiler_route(validator.validate(dsl, work / 'validation', generated=True), result)
-                if not result.get('ok') and result.get('kind') in REPAIR_KINDS:
-                    agent_invoked = True
-                    result = AgentHost(request, validator, work, args.model, backend=args.agent_backend).run(result)
-                if result.get('ok'):
-                    validated = Path(result.get('dsl_path') or dsl)
+                    validated = Path(result['dsl_path'])
                     if args.output:
                         destination = Path(args.output).resolve()
                         if any(destination.is_relative_to(root) for root in (*CODE_ROOTS, work)):
@@ -73,7 +66,6 @@ def main():
                         result['output'] = str(destination)
                     else:
                         result['dsl'] = validated.read_text()
-                result['compiler_sha256'] = result.get('compiler_sha256', compiled_from)
     except LiftError as exc:
         result = exc.record()
     except Exception as exc:
@@ -81,7 +73,8 @@ def main():
     finally:
         if temporary is not None:
             temporary.cleanup()
-    result.setdefault('agent_invoked', agent_invoked)
+    result.update(agent_status)
+    result.setdefault('agent_invoked', False)
     if work:
         for field in ('evidence', 'run_directory', 'dsl_path'):
             result.pop(field, None)
