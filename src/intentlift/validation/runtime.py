@@ -75,3 +75,6 @@ class RuntimeValidator:
                     and all(condition['passed'] is True for condition in conditions),
                     'validation does not bind the selected source, artifact and conditions', 'validation_failure')
         return result
+
+    def check_original(self, work):
+        return self.invoke('check_original', contract=self.contract, work=str(work), nvcc=self.nvcc)

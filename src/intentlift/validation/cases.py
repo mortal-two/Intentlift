@@ -4,14 +4,11 @@ import json
 import math
 from pathlib import Path
 import re
-from ml_dtypes import bfloat16, finfo
+from ml_dtypes import finfo
 import numpy as np
 from .errors import require
-from .reference import INTEGER_DTYPES, validation_reference
+from .reference import FLOAT_DTYPES, INTEGER_DTYPES, STORAGE_DTYPES, validation_reference
 
-
-FLOAT_DTYPES = {"f16": np.float16, "bf16": bfloat16, "f32": np.float32}
-STORAGE_DTYPES = {**FLOAT_DTYPES, **INTEGER_DTYPES}
 I32_MIN, I32_END = -(1 << 31), 1 << 31
 LAUNCH_RESOURCES = Path(__file__).with_name("launch_resources.json")
 
@@ -77,6 +74,10 @@ def describe_source(source, metadata, base, tilelang_root):
     entry = metadata.get('entry_name')
     require(isinstance(entry, str) and re.fullmatch(r'[A-Za-z_]\w*', entry),
             'contract requires a CUDA entry name', 'source_contract_invalid')
+    entry_symbol = metadata.get('entry_symbol')
+    require(entry_symbol is None or isinstance(entry_symbol, str)
+            and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.$]*', entry_symbol),
+            'entry_symbol must be an exact CUDA module symbol', 'source_contract_invalid')
     parameter_list = metadata.get('cuda_abi')
     require(isinstance(parameter_list, dict) and isinstance(parameter_list.get('parameters'), list),
             'contract requires a CUDA parameter list', 'source_contract_invalid')
@@ -127,6 +128,13 @@ def describe_source(source, metadata, base, tilelang_root):
         tl = Path(tilelang_root).resolve()
         includes.extend([tl / 'src', tl / '3rdparty/cutlass/include'])
     require(all(p.is_dir() for p in includes), 'CUDA include directory does not exist', 'environment_failure')
+    cxx_standard = metadata.get('cxx_standard', 'c++17')
+    require(isinstance(cxx_standard, str) and re.fullmatch(r'c\+\+(?:03|11|14|17|20)', cxx_standard),
+            'cxx_standard must name a supported CUDA C++ language standard', 'source_contract_invalid')
+    defines = metadata.get('defines', [])
+    require(isinstance(defines, list) and all(isinstance(value, str) and
+            re.fullmatch(r'[A-Za-z_]\w*(?:=[^\x00\r\n]*)?', value) for value in defines),
+            'defines must list CUDA macro names or NAME=value definitions', 'source_contract_invalid')
     force_includes = []
     if b'tl::store_global_256' in cuda_bytes or b'tl::store_global_256_conditional' in cuda_bytes:
         header = next((p / 'tl_templates/cuda/copy_sm100.h' for p in includes
@@ -136,7 +144,9 @@ def describe_source(source, metadata, base, tilelang_root):
     contract = {'source': str(source), 'source_sha256': digest, 'entry': entry,
                 'parameters': abi, 'grid': grid, 'block': block, 'shared_mem': shared,
                 'shared_mem_basis': shared_basis, 'include_dirs': [str(p) for p in includes],
-                'force_includes': force_includes}
+                'force_includes': force_includes, 'cxx_standard': cxx_standard, 'defines': defines}
+    if entry_symbol is not None:
+        contract['entry_symbol'] = entry_symbol
     if explicit:
         from .verification import configure
 

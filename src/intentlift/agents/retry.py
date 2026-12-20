@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from ..core.errors import LiftError, with_compiler_route
+from ..core.errors import LiftError, failure_diagnostic, with_compiler_route
 from ..core.sandbox import compiler_worker
 from .host import AgentHost, REPAIR_KINDS
 
@@ -29,6 +29,15 @@ def compile_and_validate(request, validator, work):
     if result['ok']:
         result['dsl_path'] = str(artifact)
     return result
+
+
+def check_repair_input(validator, work, failure):
+    original = validator.check_original(work)
+    if not original['ok']:
+        original['details']['compiler_failure'] = failure_diagnostic(failure)
+        if 'compiler_sha256' in failure:
+            original['compiler_sha256'] = failure['compiler_sha256']
+    return original
 
 
 def attempt_summary(result, number):
@@ -66,6 +75,7 @@ def retryable(result, attempts):
 def run_with_retries(request, validator, work, model, backend):
     attempts = []
     exhausted = False
+    original_checked = False
     for number in range(1, MAX_AGENT_SESSIONS + 1):
         # Removing each failed workspace keeps drafts and observations out of the next session.
         with TemporaryDirectory(prefix='attempt-', dir=work) as temporary:
@@ -73,6 +83,12 @@ def run_with_retries(request, validator, work, model, backend):
             try:
                 result = compile_and_validate(request, validator, current)
                 if not result['ok'] and result['kind'] in REPAIR_KINDS:
+                    if not original_checked and result['kind'] != 'result_mismatch':
+                        original = check_repair_input(validator, current / 'original_validation', result)
+                        if not original['ok']:
+                            result = original
+                            break
+                    original_checked = True
                     host = AgentHost(request, validator, current, model, backend=backend,
                                      extension_root=request['extension_root'])
                     try:

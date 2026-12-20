@@ -10,6 +10,8 @@ AST_RULES_FILE = "frontend_ast.json"
 IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 WARNING = re.compile(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*")
 FIELDS = {"function_kinds", "record_kinds", "member_references", "source_text_kinds", "retry_warnings"}
+ENTRY_CONTAINERS = ("FunctionTemplateDecl", "NamespaceDecl", "LinkageSpecDecl",
+                    "CXXRecordDecl", "ClassTemplateDecl", "ClassTemplateSpecializationDecl")
 
 
 def parse_ast_rules(text):
@@ -18,11 +20,13 @@ def parse_ast_rules(text):
         rules = json.loads(text)
     except ValueError as exc:
         raise LiftError("extension_invalid", "Invalid CUDA frontend rules JSON", **details) from exc
-    require(isinstance(rules, dict) and set(rules) == FIELDS,
-            "Expected function_kinds, record_kinds, member_references, source_text_kinds and retry_warnings",
+    require(isinstance(rules, dict) and FIELDS <= set(rules) <= FIELDS | {"entry_containers"},
+            "Expected AST collection rules with optional entry_containers",
             "extension_invalid", **details)
+    rules.setdefault("entry_containers", list(ENTRY_CONTAINERS))
     for field, pattern in (("function_kinds", IDENTIFIER), ("record_kinds", IDENTIFIER),
-                           ("source_text_kinds", IDENTIFIER), ("retry_warnings", WARNING)):
+                           ("source_text_kinds", IDENTIFIER), ("retry_warnings", WARNING),
+                           ("entry_containers", IDENTIFIER)):
         values = rules[field]
         require(isinstance(values, list) and all(isinstance(value, str) and pattern.fullmatch(value) for value in values)
                 and len(set(values)) == len(values), f"Invalid entries in {field}", "extension_invalid", **details)

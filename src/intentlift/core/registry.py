@@ -4,6 +4,9 @@ from pathlib import Path
 from .errors import LiftError, failure_diagnostic, require
 
 
+ROUTE_LIMIT = 32
+
+
 @dataclass(frozen=True)
 class Stage:
     name: str
@@ -34,10 +37,11 @@ class Registry:
         parent = self._active
         if parent is not None:
             entry["called_by"] = f"{parent['component']}:{parent['function']}"
-        if len(self.route) < 32:
-            self.route.append(entry)
-        else:
+        if len(self.route) == ROUTE_LIMIT:
+            # Preserve the initial dispatch and the latest conversion or failure evidence.
+            del self.route[ROUTE_LIMIT // 2]
             self.route_truncated = True
+        self.route.append(entry)
         self._active = entry
         try:
             result = function(*args)

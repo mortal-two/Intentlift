@@ -107,7 +107,7 @@ def source_declarations(lines, path, source, rules):
         previous = b""
 
 
-def select_program(declarations, entry, rules):
+def select_program(declarations, entry_symbol, rules):
     definitions = {}
     aliases = {}
     records = []
@@ -134,7 +134,7 @@ def select_program(declarations, entry, rules):
             if not any(child.get("kind") == "CompoundStmt" for child in function.get("inner", [])):
                 continue
             definitions[identity] = function
-            if function["kind"] == "FunctionDecl" and function.get("name") == entry:
+            if function.get("mangledName") == entry_symbol:
                 entries.append(function)
     if len(entries) != 1:
         return None

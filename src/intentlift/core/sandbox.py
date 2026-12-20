@@ -55,11 +55,30 @@ def compiler_worker(request, *, diagnose_source=False):
         compiled_from = fingerprint(extension_root)
         if request.get('action') == 'inspect':
             result = run_worker({'action': 'inspect', **destination}, [extension_root])
+        elif request.get('action') in {'discover', 'ingest'}:
+            frontend = {key: request[key] for key in ('source', 'clang', 'cuda_path', 'arch', 'include_dirs')}
+            for key in ('entry', 'cxx_standard', 'defines'):
+                if key in request:
+                    frontend[key] = request[key]
+            result = run_worker({'action': request['action'], 'input': frontend, **destination},
+                                [extension_root, Path(frontend['source']).parent, frontend['source'],
+                                 frontend['clang'], *frontend['include_dirs']])
+        elif request.get('action') == 'batch_ingest':
+            frontend = {key: request[key] for key in ('source_root', 'clang', 'cuda_path', 'arch', 'include_dirs')}
+            frontend.update({key: request[key] for key in ('patterns', 'max_files', 'cxx_standard', 'defines')
+                             if key in request})
+            result = run_worker({'action': 'batch_ingest', 'input': frontend, **destination},
+                                [extension_root, frontend['source_root'], frontend['clang'],
+                                 *frontend['include_dirs']])
         else:
             frontend = {key: request[key] for key in ('source', 'source_sha256', 'entry', 'clang',
                         'cuda_path', 'arch', 'include_dirs', 'grid', 'block', 'shared_mem', 'parameters')}
             frontend['force_includes'] = request.get('force_includes', [])
-            inputs = [extension_root, frontend['source'], frontend['clang'],
+            frontend['cxx_standard'] = request.get('cxx_standard', 'c++17')
+            frontend['defines'] = request.get('defines', [])
+            if 'entry_symbol' in request:
+                frontend['entry_symbol'] = request['entry_symbol']
+            inputs = [extension_root, Path(frontend['source']).parent, frontend['source'], frontend['clang'],
                       *frontend['include_dirs'], *frontend['force_includes']]
             if 'nvcc' in request:
                 nvcc = shutil.which(request['nvcc'])

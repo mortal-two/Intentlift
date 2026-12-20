@@ -9,7 +9,8 @@ import numpy as np
 
 from .cases import STORAGE_DTYPES, inputs
 from .errors import require
-from .reference import Expected, INTEGER_DTYPES, TOLERANCES, evaluate
+from .numerics import default_policy
+from .reference import Expected, FLOAT_DTYPES, evaluate
 
 
 def output_policies(parameters, overrides):
@@ -20,16 +21,13 @@ def output_policies(parameters, overrides):
     for slot, dtype in outputs.items():
         policy = overrides.get(slot)
         if policy is None:
-            if dtype in INTEGER_DTYPES:
-                policy = {'mode': 'exact_numeric'}
-            else:
-                atol, rtol = TOLERANCES[dtype]
-                policy = {'mode': 'tolerance', 'atol': atol, 'rtol': rtol}
+            policies[slot] = default_policy(STORAGE_DTYPES[dtype])
+            continue
         require(isinstance(policy, dict), 'output policy must be an object', 'source_contract_invalid')
         if policy.get('mode') == 'exact_numeric':
             require(policy.keys() == {'mode'}, 'invalid exact output policy', 'source_contract_invalid')
         else:
-            require(dtype not in INTEGER_DTYPES and policy.get('mode') == 'tolerance'
+            require(dtype in FLOAT_DTYPES and policy.get('mode') == 'tolerance'
                     and policy.keys() == {'mode', 'atol', 'rtol'}
                     and all(type(policy[key]) in (int, float) and 0 <= policy[key] < float('inf')
                             for key in ('atol', 'rtol')),
@@ -59,11 +57,14 @@ def check_input_ranges(parameters, name, values):
 def decode_case(data, parameters, name):
     input_keys = {f"input_{p['position']}": p for p in parameters if p['mode'] != 'output'}
     expected_keys = {f"expected_{p['position']}": p for p in parameters if p['mode'] != 'input'}
+    fp64_keys = {f"fp64_expected_{p['position']}" for p in expected_keys.values() if p['dtype'] in FLOAT_DTYPES}
+    preserve_keys = {f"preserve_{p['position']}" for p in expected_keys.values() if p['mode'] == 'inout'}
     values, expected = {}, {}
     try:
         with np.load(BytesIO(data), allow_pickle=False) as arrays:
-            require(set(arrays.files) == input_keys.keys() | expected_keys.keys(),
-                    f'{name} must provide all declared inputs and expected outputs', 'source_contract_invalid')
+            required = input_keys.keys() | expected_keys.keys()
+            require(required <= set(arrays.files) <= required | fp64_keys | preserve_keys,
+                    f'{name} must provide the declared inputs and expected outputs', 'source_contract_invalid')
             for key, parameter in (input_keys | expected_keys).items():
                 array = arrays[key]
                 dtype = np.dtype(STORAGE_DTYPES[parameter['dtype']])
@@ -75,7 +76,22 @@ def decode_case(data, parameters, name):
                 if key in input_keys:
                     values[slot] = np.ascontiguousarray(array)
                 else:
-                    expected[slot] = Expected(np.ascontiguousarray(array))
+                    fp64_key = f'fp64_expected_{slot}'
+                    preserve_key = f'preserve_{slot}'
+                    fp64 = arrays[fp64_key] if fp64_key in arrays.files else None
+                    preserve = arrays[preserve_key] if preserve_key in arrays.files else None
+                    for optional, dtype, label in ((fp64, np.float64, 'FP64 reference'),
+                                                   (preserve, np.bool_, 'preserve mask')):
+                        require(optional is None or (optional.dtype == dtype and optional.shape == array.shape),
+                                f'{name}/{key} has an invalid {label}', 'source_contract_invalid')
+                    expected[slot] = Expected(np.ascontiguousarray(array), fp64_value=fp64,
+                                              dual_reference=fp64 is not None, preserve=preserve)
+            for slot, output in expected.items():
+                mask = output.preserve
+                if mask is not None:
+                    require(output.value[mask].tobytes() == values[slot][mask].tobytes(),
+                            f'{name} expects a change at a protected InOut position', 'source_contract_invalid',
+                            slot=slot)
     except (AttributeError, EOFError, OSError, TypeError, ValueError, BadZipFile):
         require(False, f'{name} must be an NPZ archive of numeric arrays', 'source_contract_invalid')
     check_input_ranges(parameters, name, values)

@@ -1,6 +1,6 @@
 # 项目进度
 
-最近更新于 2026-12-15。本文件汇总 Intentlift、lift-bench 和 CompilerInfra-lift 各领域的最新状态。每次在对应章节更新范围、最新验证结果和待解决事项，保留其他领域仍有效的结论。
+最近更新于 2026-12-20。本文件汇总 Intentlift、lift-bench 和 CompilerInfra-lift 各领域的最新状态。每次在对应章节更新范围、最新验证结果和待解决事项，保留其他领域仍有效的结论。
 
 ## 项目结构
 
@@ -11,13 +11,19 @@
 
 ## CUDA 输入库
 
+### 通用输入摄取
+
+合同与摄取入口同时传递 C++ 标准和宏定义给 Clang、nvcc 与 Bench。正式编译前端对 Clang 单独失败的源码会先用 nvcc 验证，只有 nvcc 成功时才转成 `capability_missing` 交给 Agent，工具链故障和双端失败继续停止。
+
+新增 `intentlift ingest` 和 `intentlift batch-ingest`。输入登记不再要求预先提供固定 ABI、数据类型、秩、静态形状或算子名称。单文件摄取保留原始源码 SHA-256、Clang 发现的全部 CUDA 入口、模板实例参数和参数类型。Clang 因缺失头文件或暂不支持的 CUDA 语法无法完成 AST 时，摄取仍保留源码指纹、保守词法入口和原始诊断，并明确标记 `analysis_complete=false`。批量摄取递归索引 `.cu`、`.cuh`、`.cpp`、`.cc`、`.cxx`、`.h`、`.hpp`、`.inc` 和 `.inl`，可输出单一 JSON 清单。该入口扩大可登记范围，不把缺少独立验证条件的源码伪造成 DSL 通过。已用真实 Bench 目录 208 个 CUDA 文件验证，208/208 成功登记，其中 146 个完成 Clang 分析，62 个保留词法入口和源码诊断等待完整分析。
+
 | 数据集 | 当前规模与最新验证结果 |
 | --- | --- |
 | 原始数据集及启动变体 | Bench 绑定 51 个 CUDA 快照，51 个通过、0 个未通过。3 个 FP16 Softmax 启动变体均有两套验证各 40/40 的通过记录。 |
 | 公开 CUDA 源码 | 固定收录 BabelStream、CCCL、NVIDIA CUDA Samples、CUTLASS、FlashInfer、HeCBench 和 RAJAPerf。索引识别 8,012 个定义位置、7,913 段不同定义文本，包含模板、库内部入口、生成源码和测试。 |
-| 公开 CUDA 可运行输入 | 144 份固定 ABI 输入。最新新增 FasterTransformer 的半精度原地 Sigmoid 和 Bias–Tanh，各随包提供五组固定输入与独立参考。NVIDIA `simpleTemplates` 和三层 `dwtHaar1D` 也各有五组独立参考和双验记录。 |
+| 公开 CUDA 可运行输入 | 159 份固定 ABI 输入。线程迁移、CUB 块级扫描、Marching MinMax 分别完成双验 4/4、5/5、1/1。Marching MinMax 首次内置通过由 Agent 扩充编译能力，Bench 同步有序标量转换后完成双验。 |
 
-lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 144 个输入的 CUDA 源码和元数据摘要。195 个输入合同使用同一公开入口。公开输入的上游版本和许可证随 Bench 发布。
+lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 159 个输入的 CUDA 源码和元数据摘要。210 个输入合同使用同一公开入口。公开输入的上游版本和许可证随 Bench 发布。覆盖度按原始 CUDA 写法验证。转译按可观察行为与数值合同验收，编译器可将 CUDA 专有实现改写成等价的既有 IntentDSL 操作组合。
 
 ## 编译器能力
 
@@ -33,7 +39,15 @@ lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 144 个输入�
 
 ## 内置检验与 Bench 回归
 
-- Intentlift 与 lift-bench 统一使用 `--contract` 运行。191 个随包合同均能由两边读取，目录外合同可提供独立数据。通过 Bench 的多合同批次验证，`core/vector_add`、FP16 Softmax 启动特化和目录外 NVIDIA 向量加法的内置及外部验证分别通过 5/5、40/40 和 2/2。目录外合同改错独立参考值时，两端均返回 `source_result_mismatch`。
+- lift-bench 保留 210 个已登记用例、输入与独立参考。通过 `--case`、`--suite` 或 `--contract` 调用 Intentlift，汇总产品的验证结果。CUDA、DSL、数值比较和产物复验均由 Intentlift 执行。已验证 wheel 使用标准库即可列出全部 210 个用例。
+- 新架构按统一判据复跑 NVIDIA 向量加法 5/5、i64 向量加法 5/5、CUB 块级扫描 5/5、FP16 Softmax 40/40 和原地 FP16 Sigmoid 5/5。五例均通过公开入口，均未调用 Agent。向量加法另外通过原生 CPU DSL 路径、生成产物的公开 `validate` 和显式双参考合同。
+- 通用浮点判定使用 dtype 容差、参考 RMS 缩放和可选双参考误差判定。移除旧的算子舍入预算。单 tile `core/flash_attention` 原始 CUDA 在 `normal_seed_83` 有 4 个元素超差，源端检查返回 `source_result_mismatch`。这是源端专项检查，整例的新标准端到端回归尚未完成。
+- 旧标准下 210 例中 207 例通过、3 例未通过、0 例待测。Match1 与 Winograd 均由项目 Agent 扩充后，内置和 Bench 各通过 4/4。合入后两例直接复跑双验各 4/4。Marching MinMax、BlockScan、NVIDIA 向量加法及共享内存拷贝分别双验 1/1、5/5、5/5、5/5，复跑均未调用 Agent。Binary Scan 原 CUDA 在首组条件下报非法指令。显式 FMA 和完整原子操作暂缓。
+- 两套有序执行器支持长循环、整数到 FP32 转换、同位宽整数减法及地址归属可证明的部分 InOut 写回。Winograd 原合同下，独立编写的验证产物在两套执行器的 CUDA、CPU 路径各通过 4/4。会写到同一地址的变体在执行前被两套拒绝。Winograd 的自动生成产物改为嵌套并行域后双验成功。两套执行器会报告正式索引解析不支持的元组并行域与标量条件表达式组合。
+- 结构化标量循环已验证 Match1 的固定循环上界。源码复核发现当前规则在生成循环前取上界，尚未检查循环体是否更新上界所依赖的局部变量。这类 CUDA 循环的等价转译仍待真实输入复现和修复。
+- 以逐字节保留的 HeCBench 源码和依赖头文件复验块内共享累加。源文件中非 UTF-8 的字节在 Agent 文本里以转义显示，Clang 与 CUDA GPU 运行仍使用原始字节。Bench 发行包携带合同使用的上游头文件。扩充后直接重测同组件覆盖的 warp 重排和 i32 stencil，两套执行器各通过 9/9。
+- 启用 Clang 的 CUDA SDK 版本检测，包含宿主启动代码的原始 `.cu` 可用于解析选定的 Kernel。两套验证器独立定位 CUDA 模块内的入口，支持可唯一匹配的全局非模板 C++ Kernel，并保留直接查找的 C 链接入口。合入版重跑 Langevin `tanhf`、shuffle、stencil 和既有 C 链接线程索引，内置和外部各通过 14/14，均未调用 Agent。
+- Intentlift 与 lift-bench 统一使用 `--contract` 运行，目录外合同可提供独立数据。通过 Bench 的多合同批次验证，`core/vector_add`、FP16 Softmax 启动特化和目录外 NVIDIA 向量加法的内置及外部验证分别通过 5/5、40/40 和 2/2。目录外合同改错独立参考值时，两端均返回 `source_result_mismatch`。
 - 2026-12-16 全量重测 Bench 登记的 195 例，全部通过。按各用例最后一次执行统计，183 例直接通过，12 例调用 Agent 后通过。Intentlift 内置检验和 Bench 独立复验各通过 1130/1130 组。首轮并发出现 29 例候选基线冲突，另有 `public/nvidia_reduce0_117` 遇到 API HTTP 401。30 例串行重试全部通过，`nvidia_reduce0_117` 直接通过双验各 5/5。
 - 本轮从编译扩展摘要 `faacec186531` 开始，正常流程接纳通过的候选，结束时摘要为 `aa9d8b213846`。逐例报告保留每次最终通过所用的编译扩展、Agent 调用及首次失败后的重试事实。全量结果来自复测过程中实际使用的各版扩展。
 - 前端规则入口调整后的代表复核中，向量加法、在线 Softmax、跨块排他扫描和 `warp1` LayerNorm 均通过内置和 Bench 各 5/5，未调用 Agent。
@@ -49,6 +63,8 @@ lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 144 个输入�
 - Agent 将 FP16 跨步域覆盖、广播读取坐标投影、带类型的局部表达式及原地写回接入正常编译管线。打包分流以 Clang AST 的 half2 指针转换为依据，标量与打包路径均保留 FP16 加法舍入及 FP32 `tanhf → I.tanh`。同一版正式编译器重跑标量和 half2 的 1×3×64、2×7×258 共四个合同，内置和外部各通过 24/24，均未调用 Agent。打包发射目前按最后一轴的奇偶选择通道，跨行打包和表达式读取另一通道时仍需在编译器中保留并核对实际源通道。
 
 ## Agent 接入与自动扩充
+
+- 大文件的 Agent 源码上下文支持按位置分页。编译路径诊断保留首尾组件。启动 Agent 前，若尚未验证原 CUDA，则按原合同执行检查。Match1 通过该检查并正常触发 Agent。Binary Scan 的原始执行故障保留在 `cuda.execute`，不进入修复会话。
 
 - Intentlift 运行入口处理自动重测。候选基线变化、临时 API 故障或会话结束后仍有可修复诊断时，清理失败会话，立即在 `stderr` 输出失败原因和等待时间，30 秒后以当时的正式扩展重新编译和内置检验。直接通过即交付，仍有可修复失败时才启动独立 Agent 会话，最多三次。真实 ReLU 梯度并发复测中，正式扩展由一份候选更新，其余两次运行在基线冲突后直接复用已发布扩展，三个运行各通过内置与 Bench 6/6。在隔离副本中用同一真实合同验证 API 不可达时立即输出两次重试通知，两次均等待至少 30 秒，第三次失败后返回最终 JSON，临时候选全部清理。缺少凭据时直接返回配置诊断。真实 NVIDIA 向量加法经原有 Bench 入口双验各 5/5，未调用 Agent。
 - 2026-12-15 最新专项中，32×48 对角转置的 Agent 扩充允许先声明局部索引，再执行有证据的分支赋值，读取时检查是否已初始化。64×64 对角转置复用该扩充直接通过。FasterTransformer 原地 Sigmoid 的扩充按逐项地址、写入归属及成对通道依赖建模，Bias–Tanh 复用这条路径后补充只读缓存加载和半精度成员运算。半精度路径提前接管时暴露了 ReLU 梯度常量声明中的属性节点问题，Agent 核对 AST 后将属性和实际初始化表达式分开，复测通过。正式编译扩展的改动由项目 Agent 完成。

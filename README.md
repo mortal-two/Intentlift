@@ -6,16 +6,18 @@
 
 - Intentlift 独立实现并运行编译器。`src/intentlift/core/` 是固定编译机制，`extensions/` 是 Agent 可修改的组件，`agents/` 集中全部 Agent 调用与权限宿主。`validation/` 和 `knowledge/` 随包安装并受宿主保护。
 - CompilerInfra-lift 是独立的规则和结构参考项目，无代码依赖或运行调用。
-- lift-bench 从外部调用 `intentlift run`，负责登记工作负载、批量回归和独立复验。Intentlift 可以在未安装或检出 lift-bench 的环境中运行。
+- lift-bench 从外部调用 `intentlift run`，负责登记工作负载、批量回归和汇总验证结果。Intentlift 可以在未安装或检出 lift-bench 的环境中运行。
 - ~/compilerinfra、~/Intent 只读，不参与新系统的构建或运行。
 
 ## 环境与运行
 
-Intentlift 使用 cuTile 1.6、PyTorch CUDA、CUDA Driver bindings、OpenAI SDK 和 Clang，原始 CUDA 源码使用系统 nvcc 编译。内置检验器独立解析 IntentDSL，支持 cuTile 和有序标量 CUDA 两种 GPU 执行路径。逐元素数学调用的签名和目标绑定集中在 `src/intentlift/validation/math_ops.py`，按正式 IntentDSL 定义与 lift-bench 的独立实现同步维护。标量 CUDA 和原生 CPU 共用这份声明。
+Intentlift 使用 cuTile 1.6、PyTorch CUDA、CUDA Driver bindings、OpenAI SDK 和 Clang，原始 CUDA 源码使用系统 nvcc 编译。内置检验器独立解析 IntentDSL，支持 cuTile 和有序标量 CUDA 两种 GPU 执行路径。逐元素数学调用的签名和目标绑定集中在 `src/intentlift/validation/math_ops.py`，依据正式 IntentDSL 定义维护。标量 CUDA 和原生 CPU 共用这份声明。
 
 固定 CUDA 前端遇到可定位的 SDK 内建重载缺口时，先用 nvcc 编译原始 Kernel。确认属于 Clang 兼容缺口后，Agent 可以在 `extensions/frontend_compat.json` 增减带类型的内建声明，并补对应的转换能力。固定前端只为匹配的诊断生成临时声明并重新解析。扩展的保留仍由原始 CUDA 与生成 DSL 的内置数值检验决定。
 
-Agent 可在 `extensions/frontend_ast.json` 补充 AST 声明类别、成员引用收集、源码原文保留和 Clang 警告重试规则。固定前端根据这些规则从同一次解析的 AST 收集真实定义，并按声明 ID 绑定。IntentDSL 的循环和表达式发射策略在编译扩展中，验证器按受保护的 IntentDSL 接口检查输出。
+对于不属于已登记内建重载的 Clang 源码诊断，固定前端也会用同一架构的 nvcc 做独立编译核对。只有 nvcc 成功而 Clang 失败时才报告 `capability_missing`，使 Agent 能在受限的前端规则和兼容声明范围内补齐能力。工具链故障或 nvcc 同样失败时直接报告环境/源码失败。
+
+Agent 可在 `extensions/frontend_ast.json` 补充 AST 声明类别、成员引用收集、源码原文保留和 Clang 警告重试规则。固定前端根据这些规则从同一次解析的 AST 收集真实定义，并按声明 ID 绑定。IntentDSL 的循环和表达式发射策略在编译扩展中，验证器按受保护的 IntentDSL 接口检查输出。CUDA 的线程映射、共享内存、warp 指令、缓存提示和其他专有实现形式由 Lift 映射到已有 DSL 组合，不要求为它们新增 DSL 语法。只有现有 DSL 无法表达必须保留的语义时，才报告明确的 DSL 表达障碍。
 
 在自己的环境安装 `python -m pip install .` 后可直接调用 `intentlift`。从本仓库根目录运行的示例如下。
 
@@ -41,15 +43,33 @@ Responses 接口的调用方可选用 `LIFT_API_REASONING_EFFORT` 指定服务�
   --model "$OPENAI_MODEL"
 ```
 
-CUDA 输入统一通过 `--contract` 运行。Intentlift 和 lift-bench 读取同一份合同。Bench 的 `run` 把合同交给 Intentlift 完成编译和内置检验，再独立执行 CUDA 与生成的 DSL。
+CUDA 输入统一通过 `--contract` 运行。Intentlift 和 lift-bench 读取同一份合同。Bench 的 `run` 把合同交给 Intentlift 完成编译和内置检验，并汇总产品报告。
 
 ```bash
 intentlift describe --contract kernel.json
 intentlift run --contract kernel.json --output /tmp/output.intent.py
 intentlift validate --contract kernel.json --dsl /tmp/output.intent.py
 lift-bench run --contract kernel.json
-lift-bench validate --contract kernel.json --dsl /tmp/output.intent.py
+lift-bench run --case public/nvidia_vectoradd_259
 ```
+
+使用 `intentlift discover --source kernel.cu --arch sm_120` 可查询编译单元中已定义的 CUDA 入口、参数、模板实参和设备符号。这条命令可在没有 Bench 合同和 GPU 的环境使用。文件的头文件搜索路径用可重复的 `--include-dir` 指定。对于同名重载或模板实例，将 `symbol` 写入合同的 `entry_symbol`。设备符号与当前 CUDA SDK 和架构有关，切换构建环境后可重新查询。`run` 继续按合同编译、验证并在可修复失败时调用 Agent。
+
+对于尚未建立验证合同的任意 CUDA 源码，使用 `intentlift ingest --source kernel.cu`。摄取入口只负责保存源码指纹、发现 `__global__` 入口、模板声明和参数原文，不假定固定数据类型、固定秩、固定启动形状或某个算子，因此可以先登记来自网络或用户手写的 Kernel。Clang 能完成完整 AST 时会返回精确设备符号。Clang 被缺失头文件、未支持语法或局部 SDK 诊断阻断时，摄取仍保留源码和词法入口，并把诊断标为未完成分析，后续编译流程据此决定是否需要 Agent。摄取结果不代表 DSL 已生成或验证通过。
+
+`run` 是统一入口。提供 `--contract` 时执行完整编译、按需进行 Agent 扩充，并验证原始 CUDA 和生成 DSL。暂时没有验证合同时可以直接使用 `run --source kernel.cu`，它执行同样的 CUDA 摄取并返回待分析清单，不会把缺少验证条件的源码误报为编译通过。
+
+需要批量建立来源索引时使用 `batch-ingest`。它递归扫描 CUDA 源文件和常见头文件，逐文件记录 SHA-256、可发现入口、未解析模板和独立诊断，不要求为每个文件预先手写 JSON 合同。`--manifest-output` 可以把索引写到调用方指定的位置。
+
+```bash
+intentlift ingest --source /path/to/kernel.cu --arch sm_120 \
+  --include-dir /path/to/headers --manifest-output /tmp/kernel.json
+
+intentlift batch-ingest --source-root /path/to/cuda-tree --arch sm_120 \
+  --manifest-output /tmp/cuda-index.json
+```
+
+`ingest` 和 `batch-ingest` 是输入覆盖入口。需要输出可交付 IntentDSL 并进行 CUDA 与 DSL 的一致性检验时，仍使用带有独立验证条件的 `run --contract`。没有验证条件的源码不会被伪造为通过。
 
 `kernel.json` 可以使用以下结构。形状和启动配置应与实际 CUDA 入口一致，参数按声明顺序排列。
 
@@ -66,13 +86,12 @@ lift-bench validate --contract kernel.json --dsl /tmp/output.intent.py
   },
   "launch": {"blockIdx.x": 3, "threadIdx.x": 128},
   "verification": {
-    "cases": {"normal": "normal.npz", "boundaries": "boundaries.npz"},
-    "outputs": {"2": {"mode": "tolerance", "atol": 0.000001, "rtol": 0.00001}}
+    "cases": {"normal": "normal.npz", "boundaries": "boundaries.npz"}
   }
 }
 ```
 
-每个 `.npz` 通过 `input_<position>` 提供输入初态，通过 `expected_<position>` 提供独立参考输出。`inout` 同时提供初态和期望终态。数组的形状和存储类型应与 ABI 一致，BF16 使用 `uint16` 位模式。路径相对于合同文件。整数默认精确比较，浮点默认使用对应类型的容差。可用 `exact_numeric` 指定精确比较，或用 `tolerance` 明确浮点 `atol` 和 `rtol`。合同还可提供 `include_dirs`、`dynamic_shared_bytes` 和 `cuda_sha256`。使用 TileLang 头文件时可传入 `--tilelang-root`。CUDA 入口使用可由 Driver 按名加载的 `extern "C"` 内核，当前验证支持受支持类型的静态指针视图。
+每个 `.npz` 通过 `input_<position>` 提供输入初态，通过 `expected_<position>` 提供独立参考输出。`inout` 同时提供初态和期望终态。数组的形状和存储类型应与 ABI 一致，BF16 使用 `uint16` 位模式。路径相对于合同文件。整数默认精确比较，浮点默认使用 dtype 的相对容差和按参考 RMS 缩放的绝对容差。浮点输出可以额外提供独立的 `fp64_expected_<position>`，默认容差失败时按与 FP64 参考的 RMSE 和最大绝对误差判定。InOut 可以提供布尔 `preserve_<position>` 掩码，要求指定位置逐位保留。可用 `exact_numeric` 指定精确比较，或用 `tolerance` 明确浮点 `atol` 和 `rtol`。合同还可提供 `include_dirs`、`dynamic_shared_bytes`、`cuda_sha256`、`cxx_standard` 和 `defines`。`cxx_standard` 支持 nvcc 当前可用的 C++03、C++11、C++14、C++17 和 C++20 方言。`defines` 是 `NAME` 或 `NAME=value` 的列表，Clang、nvcc 和 Bench 使用同一组定义。使用 TileLang 头文件时可传入 `--tilelang-root`。CUDA 入口使用可由 Driver 按名加载的 `extern "C"` 内核，当前验证支持受支持类型的静态指针视图。
 
 `lift-bench list` 返回目录用例的合同路径。随包快照使用同名 `.cu` 文件和已登记的独立参考，可直接把随包 JSON 传给 `--contract`。`--clang`、`--cuda-path`、`--nvcc` 可显式指定。`--run-root` 选择临时工作目录的父目录，运行结束自动清理。
 
@@ -167,7 +186,7 @@ FP32 RMSNorm 支持已检查的行内平方和及 256 位向量读写。编译�
 
 静态 NHWC 卷积支持已证明等价的共享内存暂存与同尺寸奇数滤波器调度。编译器逐块检查条件加载、边缘 padding、归约尾部和输出坐标。DSL 保留 FP16 输入、原序 FP32 累加和 FP16 输出。
 
-分段前缀和支持多块静态调度。每个 CUDA 块负责逻辑轴上的一条完整数据线，编译器检查所有块的访问坐标、共享内存范围和输出覆盖。生成的 DSL 保留源端 32 lane 扫描各阶段的加法括号及相邻分段的进位顺序。
+分段前缀和支持多块静态调度。每个 CUDA 块负责逻辑轴上的一条完整数据线，编译器检查所有块的访问坐标、共享内存范围和输出覆盖。当前发射保留源端 32 lane 扫描各阶段的加法括号和分段进位。若能证明每项前缀范围、分段依赖及数值合同等价，也可用已有 DSL 扫描表达。
 
 整数路径支持 f32 向零截断到 i32，以及把行内多轮最大值选择转成 f32 值和 i32 索引的配对输出。配对输出保留源码的并列取索引及候选屏蔽规则。
 
@@ -177,6 +196,6 @@ FP32 RMSNorm 支持已检查的行内平方和及 256 位向量读写。编译�
 
 单块单 tile 的 FlashAttention 路径检查共享暂存、异步拷贝及同步顺序，恢复四维 Q/K/V 和输出视图。计算保留 f32 点积与归一化、权重先转为 f16 的舍入点及 f16 输出。已实测的形状为 `(1, 1, 64, 64)`。多块或多 tile 注意力、因果遮罩、动态形状、其他低精度运算及 FP64 仍待扩充。
 
-内置检验器按输入合同的形状和类型独立分配两侧缓冲区。原始 CUDA 与输出 DSL 分别与同一份独立参考比较，全部达标才通过。浮点按合同使用容差，整数、索引及要求精确的值采用精确比较。浮点的 NaN 位置与无穷符号必须符合参考，正负零按数值相等。内置用例包含按 ABI 和算子选择的数值条件，显式合同逐组执行调用方提供的条件。
+内置检验器按输入合同的形状和类型独立分配两侧缓冲区。原始 CUDA 与输出 DSL 分别与同一份独立参考比较，全部达标才通过。浮点按合同使用容差，整数、索引及要求精确的值采用精确比较。浮点的 NaN 位置与无穷符号必须符合参考，普通数值比较中正负零相等。每个缓冲区两侧设置越界哨兵，只读参数及显式保护的 InOut 位置执行逐位检查。内置用例包含按 ABI 和算子选择的数值条件，显式合同逐组执行调用方提供的条件。
 
 当前状态、必要修改结论和实际测试结果统一维护在 [进度记录](PROGRESS.md)。中间文件使用后清理，记录不依赖历史运行文件。

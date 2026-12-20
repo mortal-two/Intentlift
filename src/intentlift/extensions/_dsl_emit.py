@@ -2,9 +2,12 @@
 from intentlift.core.dsl_output import dimension_expression
 
 
-def parallel_headers(view, coordinates, *, grouped=False):
-    """Render loop headers for the complete logical coordinates of a view."""
-    dimensions = tuple(dimension_expression(view, axis) for axis in range(len(coordinates)))
+def parallel_headers(view, coordinates, *, grouped=False, axes=None):
+    """Render owner coordinates, optionally on explicitly proved view axes."""
+    axes = tuple(range(len(coordinates))) if axes is None else tuple(axes)
+    if len(axes) != len(coordinates) or len(set(axes)) != len(axes) or any(type(a) is not int or a < 0 for a in axes):
+        raise ValueError('invalid parallel owner axes')
+    dimensions = tuple(dimension_expression(view, axis) for axis in axes)
     if grouped and len(coordinates) > 1:
         return [f"    for {', '.join(coordinates)} in I.parallel(({', '.join(dimensions)})):"]
     return [f"{'    ' * (axis + 1)}for {coord} in I.parallel({bound}):"

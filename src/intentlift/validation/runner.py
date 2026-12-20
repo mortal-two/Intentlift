@@ -1,4 +1,5 @@
 """Real execution on identical pre-states, compared independently to a CPU reference."""
+from contextlib import suppress
 import hashlib
 import json
 import os
@@ -10,90 +11,49 @@ from .cases import STORAGE_DTYPES
 from .cuda import CudaProgram
 from .dsl import DslProgram
 from .errors import require
+from .numerics import compare
 from .reference import INTEGER_DTYPES
 from .verification import validation_cases
 
 
-UNWRITTEN = {tag: int(np.iinfo(STORAGE_DTYPES[tag]).max) for tag in ('i32', 'i64')}
-
-
-def ulp_summary(actual, reference):
-    unsigned = {2: np.uint16, 4: np.uint32}[actual.dtype.itemsize]
-    sign = 1 << (actual.dtype.itemsize * 8 - 1)
-
-    def ordered_bits(values):
-        bits = values.view(unsigned).astype(np.int64)
-        magnitude = bits & (sign - 1)
-        return np.where(bits & sign, sign - magnitude, sign + magnitude)
-
-    distance = np.abs(ordered_bits(actual) - ordered_bits(reference))
-    return {'count': int(distance.size), 'median': int(np.quantile(distance, 0.5, method='higher')),
-            'p99': int(np.quantile(distance, 0.99, method='higher')), 'max': int(distance.max())}
-
-
-def compare(actual, expected, policy):
-    reference = expected.value
-    if actual.shape != reference.shape or actual.dtype != reference.dtype:
-        return {'passed': False, 'reason': 'shape_or_dtype'}
-    equal = actual == reference
-    detail = {}
-    if actual.dtype.kind == 'f' or actual.dtype == STORAGE_DTYPES['bf16']:
-        equal |= np.isnan(actual) & np.isnan(reference)
-        finite = np.isfinite(actual) & np.isfinite(reference)
-        detail['nonfinite_mismatch_count'] = int(np.count_nonzero(~finite & ~equal))
-        if finite.any():
-            actual_f, reference_f = actual[finite], reference[finite]
-            target = np.abs(reference_f.astype(np.float64))
-            difference = np.abs(actual_f.astype(np.float64) - reference_f.astype(np.float64))
-            relative = np.divide(difference, target, out=np.zeros_like(difference), where=target != 0)
-            detail.update(max_abs_error=float(difference.max()),
-                          max_rel_error='inf' if np.any((target == 0) & (difference != 0)) else float(relative.max()),
-                          ulp=ulp_summary(actual_f, reference_f))
-            if policy['mode'] == 'tolerance':
-                budget = np.broadcast_to(expected.rounding_budget, actual.shape)[finite]
-                equal[finite] = difference <= policy['atol'] + policy['rtol'] * target + budget
-    bad = np.flatnonzero(~equal)
-    detail.update(passed=not bad.size, mismatch_count=int(bad.size))
-    if bad.size:
-        index = int(bad[0])
-        detail.update(first_mismatch=index, actual_value=str(actual.flat[index]),
-                      reference_value=str(reference.flat[index]))
-    return detail
+GUARD_BYTES = 256
+GUARD_PATTERN = 0xA5
 
 
 def prepare(contract, values, expected, device='cuda'):
     import torch
-    floating = {'f16': torch.float16, 'bf16': torch.bfloat16, 'f32': torch.float32}
-    signed = {'i32': torch.int32, 'i64': torch.int64}
-    result = []
-    for i, p in enumerate(contract['parameters']):
-        dtype = p['dtype']
-        if p['mode'] == 'output' and 'case_files' in contract:
+
+    arguments, guards = [], []
+    for i, parameter in enumerate(contract['parameters']):
+        dtype = parameter['dtype']
+        if parameter['mode'] == 'output':
             reference = expected[i].value
-            if dtype in INTEGER_DTYPES:
-                initial = np.bitwise_not(reference)
-            else:
-                initial = np.where(np.isnan(reference), 0, np.nan).astype(reference.dtype)
-            if dtype == 'bf16':
-                value = torch.from_numpy(initial.view(np.int16)).view(torch.bfloat16).to(device=device, copy=True)
-            else:
-                value = torch.tensor(initial, device=device)
-        elif p['mode'] == 'output':
-            if dtype in UNWRITTEN:
-                # Registered contracts exclude the signed maximum from valid outputs.
-                value = torch.full(p['shape'], UNWRITTEN[dtype], dtype=signed[dtype], device=device)
-            elif dtype in {'i8', 'u8'}:
-                # Every byte is a legal result, so initialize each slot to a different value.
-                initial = np.ascontiguousarray(np.bitwise_not(expected[i].value))
-                value = torch.tensor(initial, device=device)
-            else:
-                value = torch.full(p['shape'], float('nan'), dtype=floating[dtype], device=device)
-        elif dtype == 'bf16':
-            value = torch.from_numpy(values[i].view(np.int16)).view(torch.bfloat16).to(device=device, copy=True)
+            initial = (np.bitwise_not(reference) if dtype in INTEGER_DTYPES else
+                       np.where(np.isnan(reference), 0, np.nan).astype(reference.dtype))
         else:
-            value = torch.tensor(values[i], device=device)
-        result.append(value)
-    return result
+            initial = values[i]
+        value = torch.from_numpy(initial.view(np.int16) if dtype == 'bf16' else initial)
+        if dtype == 'bf16':
+            value = value.view(torch.bfloat16)
+        padding = GUARD_BYTES // value.element_size()
+        storage = torch.empty(value.numel() + 2 * padding, dtype=value.dtype, device=device)
+        raw = storage.view(torch.uint8)
+        raw[:GUARD_BYTES].fill_(GUARD_PATTERN)
+        raw[-GUARD_BYTES:].fill_(GUARD_PATTERN)
+        argument = storage[padding:-padding].view(value.shape)
+        argument.copy_(value)
+        arguments.append(argument)
+        guards.append(raw)
+    return arguments, guards
+
+
+def check_guards(guards, *, generated=False):
+    kind = 'generated_program_invalid' if generated else 'source_contract_invalid'
+    side = 'generated DSL' if generated else 'original CUDA'
+    for slot, raw in enumerate(guards):
+        require(bool((raw[:GUARD_BYTES] == GUARD_PATTERN).all()
+                     & (raw[-GUARD_BYTES:] == GUARD_PATTERN).all()),
+                f'{side} wrote beyond a declared ABI view', kind, stage='validation.compare', slot=slot)
 
 
 def read_buffer(value, dtype):
@@ -104,12 +64,65 @@ def read_buffer(value, dtype):
     return cpu.numpy()
 
 
-def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
-    import torch
+def prepare_workspace(work):
     work = Path(work).resolve()
     for repository in CODE_ROOTS:
         require(not work.is_relative_to(repository), 'execution artifacts must be outside repositories')
     work.mkdir(parents=True, exist_ok=False)
+    return work
+
+
+def compare_argument(contract, parameter, actual, values, expected, *, generated=False):
+    slot = parameter['position']
+    invalid = 'generated_program_invalid' if generated else 'source_contract_invalid'
+    side = 'generated DSL' if generated else 'original CUDA'
+    if parameter['mode'] == 'input':
+        require(actual.tobytes() == values[slot].tobytes(),
+                f'{side} modified a declared input-only view', invalid, slot=slot)
+        return None
+    preserve = expected[slot].preserve
+    if preserve is not None:
+        require(actual[preserve].tobytes() == values[slot][preserve].tobytes(),
+                f'{side} modified a protected InOut position', invalid, slot=slot)
+    policy = contract['validation']['reference']['outputs'][str(slot)]
+    return compare(actual, expected[slot], policy)
+
+
+def check_original(contract, nvcc, work):
+    """Check the original program before starting a potentially long repair session."""
+    cuda = CudaProgram(contract, nvcc, prepare_workspace(work))
+    try:
+        for condition, values, expected in validation_cases(contract):
+            original, original_guards = prepare(contract, values, expected)
+            try:
+                cuda.run(original)
+            except LiftError as exc:
+                exc.details.setdefault('stage', 'cuda.execute')
+                exc.details.setdefault('condition', condition)
+                raise
+            except RuntimeError as exc:
+                raise LiftError('environment_failure', 'original CUDA failed during execution',
+                                stage='cuda.execute', condition=condition, diagnostic=str(exc)[:1200]) from exc
+            check_guards(original_guards)
+            for parameter, buffer in zip(contract['parameters'], original):
+                outcome = compare_argument(contract, parameter, read_buffer(buffer, parameter['dtype']),
+                                           values, expected)
+                if outcome is not None and not outcome['passed']:
+                    raise LiftError('source_result_mismatch', 'CUDA exceeded the independent reference accuracy contract',
+                                    stage='validation.compare', condition=condition,
+                                    slot=parameter['position'], cuda=outcome)
+    except BaseException:
+        # A CUDA execution fault may also be reported while unloading the module.
+        with suppress(LiftError):
+            cuda.close()
+        raise
+    cuda.close()
+    return {'ok': True}
+
+
+def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
+    import torch
+    work = prepare_workspace(work)
     os.environ['CUDA_TILE_CACHE_DIR'] = str(work / 'cutile_cache')
     artifact = Path(dsl_source).read_bytes()
     (work / 'generated.intent.py').write_bytes(artifact)
@@ -133,33 +146,23 @@ def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
             for slot, value in sorted(values.items()):
                 digest.update(str(slot).encode())
                 digest.update(value.tobytes())
-            original = prepare(contract, values, expected)
-            converted = prepare(contract, values, expected, device=dsl_backend)
+            original, original_guards = prepare(contract, values, expected)
+            converted, converted_guards = prepare(contract, values, expected, device=dsl_backend)
             cuda.run(original)
+            check_guards(original_guards)
             dsl.run(converted)
+            check_guards(converted_guards, generated=True)
             outputs = []
             for i, p in enumerate(contract['parameters']):
                 left = read_buffer(original[i], p['dtype'])
                 right = read_buffer(converted[i], p['dtype'])
-                if p['mode'] != 'input':
-                    if p['mode'] == 'output' and p['dtype'] in UNWRITTEN and 'case_files' not in contract:
-                        sentinel = UNWRITTEN[p['dtype']]
-                        require(not (left == sentinel).any(),
-                                'CUDA did not write all signed integer outputs', 'source_contract_invalid')
-                        require(not (right == sentinel).any(),
-                                'DSL did not write all signed integer outputs', 'generated_program_invalid')
-                    policy = contract['validation']['reference']['outputs'][str(i)]
-                    cuda_error = compare(left, expected[i], policy)
-                    dsl_error = compare(right, expected[i], policy)
+                cuda_error = compare_argument(contract, p, left, values, expected)
+                dsl_error = compare_argument(contract, p, right, values, expected, generated=True)
+                if cuda_error is not None:
                     np.savez(work / f'{condition}_output_{i}.npz', cuda=left, dsl=right,
                              reference=expected[i].value)
                     outputs.append({'slot': i, 'passed': cuda_error['passed'] and dsl_error['passed'],
                                     'cuda': cuda_error, 'dsl': dsl_error})
-                else:
-                    require(np.array_equal(left, values[i], equal_nan=True),
-                            'original CUDA modified a declared input-only view', 'source_contract_invalid')
-                    require(np.array_equal(right, values[i], equal_nan=True),
-                            'generated DSL modified an input-only view', 'generated_program_invalid')
             records.append({'condition': condition, 'input_sha256': digest.hexdigest(),
                             'passed': all(o['passed'] for o in outputs), 'outputs': outputs})
     finally:

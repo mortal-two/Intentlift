@@ -1,10 +1,13 @@
 """Shared compiler Agent host. Every backend uses the same guarded tools."""
 import ast
+from bisect import bisect_right
+from functools import cached_property
 import hashlib
 from itertools import islice
 import json
 import os
 from pathlib import Path
+import re
 import threading
 from ..core.cuda_diagnostics import stable_failure
 from ..core.errors import LiftError, failure_diagnostic, require, with_compiler_route
@@ -19,6 +22,7 @@ from .cuda_headers import CudaHeaders
 STOP_KINDS = {'no_progress', 'boundary_required', 'dsl_expression_obstacle'}
 REPAIR_KINDS = {'capability_missing', 'extension_invalid', 'generated_program_invalid', 'result_mismatch'}
 FRONTEND_RULES = {RULES_FILE: parse_overloads, AST_RULES_FILE: parse_ast_rules}
+SOURCE_PAGE_CHARS = 12_000
 
 
 def semantic_state(root):
@@ -53,7 +57,12 @@ def function(name, description, properties=None, required=None):
 TEXT = {'type': 'string'}
 OFFSET = {'type': 'integer', 'minimum': 0, 'maximum': 2147483647}
 TOOLS = [
-    function('task_context', 'Read the request, cuda_source, failure, observations, needs_repair and rules_path for this session.'),
+    function('task_context', 'Read the request, CUDA source preview, failure, observations, needs_repair and rules_path. '
+             'If cuda_source_next is present, use read_cuda_source to read more.'),
+    function('read_cuda_source', 'Read a page of the original CUDA source. Start at a diagnostic line and column, '
+             'or follow next from the previous page. Line and column start at 1.',
+             {'line': {'type': 'integer', 'minimum': 1}, 'column': {'type': 'integer', 'minimum': 1}},
+             ['line', 'column']),
     function('inspect', 'Read the candidate pipeline, registered components, frontend_ast rules and frontend compatibility declarations.'),
     function('cuda_ast', 'Read the current CUDA parsed with candidate frontend rules. Use definition=-1 and offset=0 to list definitions, then a returned definition index to read nodes. Definition 0 is the entry. Follow next_offset for more nodes.',
              {'definition': {'type': 'integer', 'minimum': -1},
@@ -196,12 +205,35 @@ class AgentHost:
             require(fingerprint(path) == digest, 'protected framework, knowledge or runtime validation changed during iteration',
                     'boundary_required')
 
+    @cached_property
+    def source_snapshot(self):
+        raw = Path(self.request['source']).read_bytes()
+        require(hashlib.sha256(raw).hexdigest() == self.request['source_sha256'],
+                'CUDA source changed before the repair session read it', 'input_invalid')
+        text = raw.decode('utf-8', errors='backslashreplace').replace('\r\n', '\n').replace('\r', '\n')
+        return text, [0, *(match.end() for match in re.finditer('\n', text))]
+
+    def read_cuda_source(self, line, column):
+        text, starts = self.source_snapshot
+        require(1 <= line <= len(starts), 'CUDA source line is outside the file', 'extension_invalid', line=line)
+        first = starts[line - 1]
+        line_end = starts[line] - 1 if line < len(starts) else len(text)
+        offset = first + column - 1
+        require(1 <= column and offset <= line_end, 'CUDA source column is outside the line',
+                'extension_invalid', line=line, column=column)
+        end = min(offset + SOURCE_PAGE_CHARS, len(text))
+        next_page = None
+        if end < len(text):
+            next_line = bisect_right(starts, end)
+            next_page = {'line': next_line, 'column': end - starts[next_line - 1] + 1}
+        return {'ok': True, 'content': text[offset:end], 'line': line, 'column': column, 'next': next_page}
+
     def read_file(self, path):
         requested = Path(path).expanduser()
         if requested.is_absolute():
             target = requested.resolve()
             if target == Path(self.request['source']).resolve():
-                return {'ok': True, 'content': target.read_text()}
+                return self.read_cuda_source(1, 1)
             for extension in (self.candidate, self.extensions, EXTENSIONS):
                 if target.is_relative_to(extension):
                     target = (self.candidate / target.relative_to(extension)).resolve()
@@ -307,6 +339,8 @@ class AgentHost:
     def dispatch(self, name, args):
         if name == 'task_context':
             return {'ok': True, **self.context()}
+        if name == 'read_cuda_source':
+            return self.read_cuda_source(**args)
         if name == 'inspect':
             return compiler_worker({'action': 'inspect', 'extension_root': str(self.candidate)})
         if name == 'cuda_ast':
@@ -358,8 +392,10 @@ class AgentHost:
         return (KNOWLEDGE / 'compiler.md').read_text()
 
     def context(self):
+        page = self.read_cuda_source(1, 1)
+        continuation = {'cuda_source_next': page['next']} if page['next'] is not None else {}
         return {'rules_path': 'knowledge/compiler.md', 'failure': self.failure, 'request': self.request,
-                'cuda_source': Path(self.request['source']).read_text(),
+                'cuda_source': page['content'], **continuation,
                 'needs_repair': self.needs_repair, 'observations': self.observations}
 
     def stop_diagnostics(self, trigger):
@@ -399,7 +435,7 @@ class AgentHost:
         if errors:
             return LiftError('extension_invalid', errors[0].message[:1000]).record()
         if (self.accepted is not None or self.stopped is not None) and name not in {
-                'task_context', 'inspect', 'read_file', 'cuda_ast', 'read_generated',
+                'task_context', 'inspect', 'read_file', 'read_cuda_source', 'cuda_ast', 'read_generated',
                 'list_cuda_headers', 'read_cuda_header'}:
             return self.accepted or self.stopped
         self.check_protected()

@@ -12,6 +12,33 @@ def check(result, operation):
     return result[1:]
 
 
+def kernel_function(driver, module, entry, symbol=None):
+    if symbol is not None:
+        resolved = driver.cuModuleGetFunction(module, symbol.encode())
+        require(resolved[0] != driver.CUresult.CUDA_ERROR_NOT_FOUND,
+                f'CUDA module does not contain the selected entry symbol for {entry}', 'source_contract_invalid')
+        return check(resolved, 'cuModuleGetFunction')[0]
+    entry_name = entry.encode()
+    direct = driver.cuModuleGetFunction(module, entry_name)
+    if direct[0] != driver.CUresult.CUDA_ERROR_NOT_FOUND:
+        return check(direct, 'cuModuleGetFunction')[0]
+
+    # A global CUDA C++ function uses an Itanium ABI length-prefixed name.
+    # Match the complete global name and reject ambiguous overloads. Template
+    # specializations retain the source function name in their ABI symbol.
+    count, = check(driver.cuModuleGetFunctionCount(module), 'cuModuleGetFunctionCount')
+    functions, = check(driver.cuModuleEnumerateFunctions(count, module), 'cuModuleEnumerateFunctions')
+    prefix = f'_Z{len(entry_name)}'.encode() + entry_name
+    matches = []
+    for function in functions:
+        name, = check(driver.cuFuncGetName(function), 'cuFuncGetName')
+        if name.startswith(prefix):
+            matches.append(function)
+    require(len(matches) == 1, f'CUDA entry {entry} has {len(matches)} matching C++ functions',
+            'source_contract_invalid')
+    return matches[0]
+
+
 class CudaProgram:
     def __init__(self, contract, nvcc, work, name='original'):
         import torch
@@ -38,7 +65,11 @@ class CudaProgram:
         check(driver.cuInit(0), 'cuInit')
         self.image = image.read_bytes()
         self.module, = check(driver.cuModuleLoadData(self.image), 'cuModuleLoadData')
-        self.function, = check(driver.cuModuleGetFunction(self.module, contract['entry'].encode()), 'cuModuleGetFunction')
+        try:
+            self.function = kernel_function(driver, self.module, contract['entry'], contract.get('entry_symbol'))
+        except Exception:
+            self.close()
+            raise
 
     def run(self, arguments):
         import torch

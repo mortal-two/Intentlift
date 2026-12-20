@@ -18,6 +18,10 @@ def main():
             from .runner import run
 
             result = run(request['contract'], request['dsl'], request['nvcc'], request['work'], request['dsl_backend'])
+        elif request['action'] == 'check_original':
+            from .runner import check_original
+
+            result = check_original(request['contract'], request['nvcc'], request['work'])
         else:
             raise LiftError('validation_failure', 'unknown runtime validator action')
     except LiftError as exc:

@@ -188,13 +188,28 @@ def capture_warp(parsed, registry):
 
 
 def capture(parsed,context,registry):
+    from . import launch_members
+    result = registry.run_component(launch_members.capture, parsed, context, registry)
+    if result is not None: return result
     from . import cooperative_records
     result = registry.run_component(cooperative_records.capture, parsed, context, registry)
+    if result is not None: return result
+    from . import _affine_block_scalar
+    result = registry.run_component(_affine_block_scalar.capture, parsed, context, registry)
+    if result is not None: return result
+    from . import _shuffle_scalar
+    result = registry.run_component(_shuffle_scalar.capture, parsed, context, registry)
     if result is not None: return result
     from . import bounded_f32
     result = registry.run_component(bounded_f32.capture_f32, parsed, context, registry)
     if result is not None: return result
+    from . import _structured_scalar
+    result = registry.run_component(_structured_scalar.capture, parsed, context, registry)
+    if result is not None: return result
     from .integer_members import capture_integer
+    from . import simt_members
+    result = registry.run_component(simt_members.capture_pointwise, parsed)
+    if result is not None: return result
     from . import bounded_half
     result = registry.run_component(bounded_half.capture_half, parsed, context, registry)
     if result is not None: return result
@@ -208,6 +223,9 @@ def capture(parsed,context,registry):
     from . import shared_transpose
     result=registry.run_component(shared_transpose.capture_tile, parsed, context, registry)
     if result is not None: return result
+    from . import _static_integer_shared
+    result=registry.run_component(_static_integer_shared.capture, parsed, registry)
+    if result is not None: return result
     from . import _shared_scalar
     result=registry.run_component(_shared_scalar.capture, parsed, registry)
     if result is not None: return result
@@ -218,24 +236,39 @@ def capture(parsed,context,registry):
 
 def emit(program,context,registry):
     e=program['expression']
+    if e['op']=='affine_block_ssa':
+        from . import _affine_block_scalar
+        return registry.run_component(_affine_block_scalar.emit, program, context, registry)
+    if e['op']=='launch_members':
+        from . import launch_members
+        return registry.run_component(launch_members.emit, program, context, registry)
     if e['op']=='cooperative_record_members':
         from . import cooperative_records
         return registry.run_component(cooperative_records.emit, program)
     if e['op']=='finite_f32':
         from . import bounded_f32
         return registry.run_component(bounded_f32.emit, program, context, registry)
+    if e['op']=='structured_scalar':
+        from . import _structured_scalar
+        return registry.run_component(_structured_scalar.emit, program, context, registry)
     if e['op']=='bounded_half':
         from . import bounded_half
         return registry.run_component(bounded_half.emit, program, context, registry)
     if e['op']=='read':
         from . import intentdsl
         return registry.run_component(intentdsl.emit, program, context, registry)
+    if e['op'] in {'static_i32_ssa','cub_block_exclusive_scan_i32'}:
+        from . import _static_integer_shared
+        return registry.run_component(_static_integer_shared.emit, program)
     if e['op']=='block_scalar_ssa':
         from . import _shared_scalar
         return registry.run_component(_shared_scalar.emit, program)
     if e['op']=='integer_stream':
         from .integer_members import emit as emit_integer
         return registry.run_component(emit_integer, program, context, registry)
+    if e['op']=='simt_pointwise_ssa':
+        from . import simt_members
+        return registry.run_component(simt_members.emit, program, context, registry)
     if e['op']!='warp_byte_ssa':
         return registry.run_component(registry.stages['intentdsl.typed_byte_simt'].run, program, context, registry)
     abi=program['parameters']; nodes=e['nodes']; stores=e['stores']; out=program['store']

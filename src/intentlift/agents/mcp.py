@@ -48,6 +48,12 @@ def standalone():
             initial = host.validate()
             if not initial.get('ok') and initial.get('kind') not in REPAIR_KINDS:
                 raise LiftError.from_record(initial, default_message='compiler unavailable')
+            if not initial.get('ok') and initial.get('kind') != 'result_mismatch':
+                from .retry import check_repair_input
+
+                original = check_repair_input(validator, Path(temporary) / 'original_validation', initial)
+                if not original['ok']:
+                    raise LiftError.from_record(original)
             host.needs_repair = not initial.get('ok')
             host.failure = {k: v for k, v in initial.items() if k not in {'dsl', 'dsl_path'}}
             from .mcp_bridge import serve

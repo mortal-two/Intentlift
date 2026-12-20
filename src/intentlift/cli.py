@@ -7,15 +7,29 @@ import tempfile
 from .agents.config import BACKENDS, catalog
 from .agents.context import prepare_request
 from .agents.retry import run_with_retries
-from .core.errors import LiftError
+from .core.errors import LiftError, require
 from .core.sandbox import CODE_ROOTS, EXTENSIONS, compiler_worker
 from .validation.runtime import RuntimeValidator, add_input_arguments
 
 
 def main():
     parser = argparse.ArgumentParser(description='Compile CUDA to IntentDSL; validate every completed run independently')
-    parser.add_argument('action', choices=['run', 'describe', 'validate', 'inspect', 'agents'])
+    parser.add_argument('action', choices=['run', 'describe', 'discover', 'ingest', 'batch-ingest',
+                                           'validate', 'inspect', 'agents'])
     add_input_arguments(parser)
+    parser.add_argument('--source', help='CUDA source file for discover or ingest')
+    parser.add_argument('--source-root', help='Directory of CUDA sources for batch-ingest')
+    parser.add_argument('--pattern', action='append', dest='patterns',
+                        help='Source glob for batch-ingest, repeatable')
+    parser.add_argument('--max-files', type=int, help='Maximum files for batch-ingest')
+    parser.add_argument('--manifest-output', help='Write ingest JSON to this explicit path')
+    parser.add_argument('--entry', help='Optional CUDA entry name filter for discover or ingest')
+    parser.add_argument('--include-dir', action='append', default=[], help='CUDA include directory for discover')
+    parser.add_argument('--define', action='append', dest='defines', default=[],
+                        help='Preprocessor definition for CUDA discovery or intake')
+    parser.add_argument('--std', dest='cxx_standard', default='c++17',
+                        help='CUDA C++ language standard for discovery or intake')
+    parser.add_argument('--arch', default='sm_80', help='CUDA device architecture for discover')
     parser.add_argument('--clang', default=shutil.which('clang++'))
     parser.add_argument('--cuda-path', default='/usr/local/cuda-12.8')
     parser.add_argument('--nvcc', default='/usr/local/cuda/bin/nvcc')
@@ -32,6 +46,56 @@ def main():
     try:
         if args.action == 'inspect':
             result = compiler_worker({'action': 'inspect', 'extension_root': str(EXTENSIONS)})
+        elif args.action == 'run' and args.source and not args.contract:
+            require(Path(args.source).is_file(), 'run --source requires an existing CUDA source file',
+                    'input_invalid')
+            require(args.clang, 'Clang is required for CUDA intake', 'configuration_failure')
+            includes = [Path(path).resolve() for path in args.include_dir]
+            if args.tilelang_root:
+                root = Path(args.tilelang_root).resolve()
+                includes.extend((root / 'src', root / '3rdparty/cutlass/include'))
+            require(all(path.is_dir() for path in includes), 'CUDA include directory does not exist',
+                    'configuration_failure')
+            result = compiler_worker({'action': 'ingest', 'extension_root': str(EXTENSIONS),
+                                      'source': str(Path(args.source).resolve()), 'clang': args.clang,
+                                      'cuda_path': args.cuda_path, 'arch': args.arch,
+                                      'include_dirs': [str(path) for path in includes],
+                                      'defines': args.defines, 'cxx_standard': args.cxx_standard,
+                                      **({'entry': args.entry} if args.entry else {})})
+        elif args.action in {'discover', 'ingest'}:
+            require(args.source and Path(args.source).is_file(),
+                    f'{args.action} requires an existing --source file',
+                    'input_invalid')
+            require(args.clang, 'Clang is required for CUDA discovery', 'configuration_failure')
+            includes = [Path(path).resolve() for path in args.include_dir]
+            if args.tilelang_root:
+                root = Path(args.tilelang_root).resolve()
+                includes.extend((root / 'src', root / '3rdparty/cutlass/include'))
+            require(all(path.is_dir() for path in includes), 'CUDA include directory does not exist',
+                    'configuration_failure')
+            result = compiler_worker({'action': args.action, 'extension_root': str(EXTENSIONS),
+                                      'source': str(Path(args.source).resolve()), 'clang': args.clang,
+                                      'cuda_path': args.cuda_path, 'arch': args.arch,
+                                      'include_dirs': [str(path) for path in includes],
+                                      'defines': args.defines, 'cxx_standard': args.cxx_standard,
+                                      **({'entry': args.entry} if args.entry else {})})
+        elif args.action == 'batch-ingest':
+            require(args.source_root and Path(args.source_root).is_dir(),
+                    'batch-ingest requires an existing --source-root directory', 'input_invalid')
+            require(args.clang, 'Clang is required for batch-ingest', 'configuration_failure')
+            includes = [Path(path).resolve() for path in args.include_dir]
+            if args.tilelang_root:
+                root = Path(args.tilelang_root).resolve()
+                includes.extend((root / 'src', root / '3rdparty/cutlass/include'))
+            require(all(path.is_dir() for path in includes), 'CUDA include directory does not exist',
+                    'configuration_failure')
+            result = compiler_worker({'action': 'batch_ingest', 'extension_root': str(EXTENSIONS),
+                                      'source_root': str(Path(args.source_root).resolve()),
+                                      'clang': args.clang, 'cuda_path': args.cuda_path, 'arch': args.arch,
+                                      'include_dirs': [str(path) for path in includes],
+                                      'defines': args.defines, 'cxx_standard': args.cxx_standard,
+                                      **({'patterns': args.patterns} if args.patterns else {}),
+                                      **({'max_files': args.max_files} if args.max_files else {})})
         elif args.action == 'agents':
             result = catalog()
         else:
@@ -73,6 +137,12 @@ def main():
     finally:
         if temporary is not None:
             temporary.cleanup()
+    if (args.manifest_output and args.action in {'run', 'ingest', 'batch-ingest'}
+            and (args.source or args.source_root) and result.get('ok')):
+        manifest = Path(args.manifest_output).resolve()
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        manifest.write_text(json.dumps(result, ensure_ascii=False, indent=2) + '\n')
+        result['manifest_output'] = str(manifest)
     result.update(agent_status)
     result.setdefault('agent_invoked', False)
     if work:

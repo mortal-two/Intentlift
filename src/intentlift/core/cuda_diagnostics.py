@@ -87,7 +87,8 @@ def stable_failure(value):
         return [stable_failure(item) for item in value]
     if not isinstance(value, dict):
         return value
-    excluded = {'input_structure', 'diagnostic', 'compatibility_diagnostic', 'compiler_route', 'checks'}
+    excluded = {'input_structure', 'diagnostic', 'compatibility_diagnostic',
+                'compiler_route', 'compiler_route_truncated', 'checks'}
     evidence = value.get('source_declarations')
     resolved = ({item.get('field') for item in evidence if isinstance(item, dict)
                  and isinstance(item.get('field'), str)} if isinstance(evidence, list) else set())

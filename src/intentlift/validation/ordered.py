@@ -14,6 +14,7 @@ UNSIGNED_TYPES = {'i32': 'unsigned', 'i64': 'uint64_t'}
 BINARY = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/'}
 NARROW_BINARY = {ast.Add: '__hadd', ast.Mult: '__hmul'}
 INDEX_OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.FloorDiv: '/', ast.Mod: '%'}
+INDEX_MIN, INDEX_MAX = -(1 << 31), (1 << 31) - 1
 COMPARE = {ast.Lt: '<', ast.LtE: '<=', ast.Gt: '>', ast.GtE: '>=', ast.Eq: '==', ast.NotEq: '!='}
 FLOAT_CASTS = {('f16', 'f32'): '__half2float', ('f32', 'f16'): '__float2half_rn',
                ('bf16', 'f32'): '__bfloat162float', ('f32', 'bf16'): '__float2bfloat16_rn'}
@@ -27,6 +28,10 @@ class OrderedKernel:
         self.coordinates = []
         self.values = {}
         self.written = set()
+        self.parallel_owners = ()
+        self.parallel_owner_rank = 0
+        self.inout_projections = {}
+        self.partial_inout = set()
         self.lines = []
         self.indent = 1
         self.serial_depth = 0
@@ -133,9 +138,7 @@ class OrderedKernel:
         require(len(indices) == len(view['shape']), 'ordered access rank mismatch', 'generated_program_invalid')
         names = [index.id if isinstance(index, ast.Name) else None for index in indices]
         independent = len(self.coordinates) != self.sequential_owner_rank
-        if store and independent:
-            require(not self.serial_depth and names == self.coordinates and name not in self.written,
-                    'output must be written once at the complete parallel coordinate', 'generated_program_invalid')
+        complete = not self.serial_depth and names == self.coordinates and name not in self.written
         offset = '0'
         for index, extent in zip(indices, view['shape']):
             checked = self.index(index)
@@ -145,9 +148,24 @@ class OrderedKernel:
                                 view=name, index=ast.unparse(index)[:160], extent=extent,
                                 line=index.lineno, column=index.col_offset + 1)
             code, (lo, hi) = checked
-            require(0 <= lo <= hi < extent and (not store or not independent or (lo == 0 and hi + 1 == extent)),
+            require(0 <= lo <= hi < extent,
                     'ordered member coordinate is outside the view extent', 'generated_program_invalid')
+            complete &= lo == 0 and hi + 1 == extent
             offset = f'(({offset}) * {extent} + {code})'
+        if store and independent and not complete:
+            require(view['mode'] == 'inout' and len(self.coordinates) == self.parallel_owner_rank,
+                    'output must be written once at the complete parallel coordinate',
+                    'generated_program_invalid', view=name, line=node.lineno, column=node.col_offset + 1)
+            self.partial_inout.add(name)
+        if view['mode'] == 'inout' and self.parallel_owners:
+            # Each varying owner must be recoverable from the same address axis
+            # in every access to a view with partial writes, including reads.
+            projection = {owner: {axis for axis, coordinate in enumerate(names) if coordinate == owner}
+                          for owner in self.parallel_owners}
+            previous = self.inout_projections.setdefault(name, projection)
+            if previous is not projection:
+                for owner in self.parallel_owners:
+                    previous[owner].intersection_update(projection[owner])
         return f"p{view['position']}[{offset}]", view['dtype']
 
     def expression(self, node):
@@ -184,16 +202,21 @@ class OrderedKernel:
             left, ltype = self.expression(node.left)
             right, rtype = self.expression(node.right)
             operation = type(node.op)
-            if ltype == rtype and operation in NARROW_BINARY:
-                if ltype in {'f16', 'bf16'}:
-                    return f'{NARROW_BINARY[operation]}({left}, {right})', ltype
-                if ltype in UNSIGNED_TYPES:
-                    unsigned = UNSIGNED_TYPES[ltype]
-                    return (f'static_cast<{TYPES[ltype]}>('
-                            f'static_cast<{unsigned}>({left}) {BINARY[operation]} '
-                            f'static_cast<{unsigned}>({right}))', ltype)
-            require(ltype == rtype == 'f32', 'ordered arithmetic requires f32 operands', 'bench_unsupported')
-            return f'({left} {BINARY[type(node.op)]} {right})', 'f32'
+            operator = BINARY[operation]
+            details = {'operator': operator, 'operand_types': [ltype, rtype],
+                       'line': node.lineno, 'column': node.col_offset + 1}
+            require(ltype == rtype, 'ordered arithmetic requires matching operand types',
+                    'generated_program_invalid', **details)
+            if ltype in {'f16', 'bf16'} and operation in NARROW_BINARY:
+                return f'{NARROW_BINARY[operation]}({left}, {right})', ltype
+            if ltype in UNSIGNED_TYPES and operation in (ast.Add, ast.Sub, ast.Mult):
+                unsigned = UNSIGNED_TYPES[ltype]
+                return (f'static_cast<{TYPES[ltype]}>('
+                        f'static_cast<{unsigned}>({left}) {operator} '
+                        f'static_cast<{unsigned}>({right}))', ltype)
+            require(ltype == 'f32', 'ordered arithmetic operator is unsupported for this type',
+                    'bench_unsupported', **details)
+            return f'({left} {operator} {right})', 'f32'
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in COMPARE:
             left, ltype = self.expression(node.left)
             right, rtype = self.expression(node.comparators[0])
@@ -255,9 +278,12 @@ class OrderedKernel:
                 return f'static_cast<int>({code})', 'i32'
             if self.op(node.args[1], 'i64') and source == 'index':
                 return f'static_cast<int64_t>({code})', 'i64'
+            if self.op(node.args[1], 'f32') and source in {'index', 'i32', 'i64'}:
+                return f'static_cast<float>({code})', 'f32'
             if self.op(node.args[1], 'i32') and source == 'f32':
                 return f'__float2int_rz({code})', 'i32'
-            raise LiftError('bench_unsupported', 'unsupported ordered cast', **call_location(node))
+            raise LiftError('bench_unsupported', 'unsupported ordered cast', source_dtype=source,
+                            target_dtype=ast.unparse(node.args[1])[:120], **call_location(node))
         raise LiftError('bench_unsupported', 'unsupported ordered DSL call', **call_location(node))
 
     def math_call(self, operation, node):
@@ -321,6 +347,16 @@ class OrderedKernel:
         if isinstance(loop.target, ast.Tuple):
             require(isinstance(extent, ast.Tuple) and 1 <= len(extent.elts) == len(loop.target.elts),
                     'parallel coordinate and extent tuples differ', 'generated_program_invalid')
+            selection = next((node for statement in loop.body for node in ast.walk(statement)
+                              if isinstance(node, ast.IfExp)), None)
+            if selection is not None:
+                raise LiftError(
+                    'generated_program_invalid', 'indexed capture cannot use scalar conditionals under tuple owners',
+                    diagnostic_code='tuple_parallel_scalar_condition',
+                    condition_line=selection.lineno, **call_location(loop.iter),
+                    hint='Emit one nested I.parallel per owner axis, preserving extents and store coordinates. '
+                         'In the ordered body, use I.f32(-0.0) - x to express ordinary FP32 negation.',
+                )
             targets, bounds = loop.target.elts, extent.elts
         else:
             targets, bounds = [loop.target], [extent]
@@ -366,28 +402,34 @@ class OrderedKernel:
             if isinstance(stmt, ast.For):
                 static = isinstance(stmt.iter, ast.Call) and self.op(stmt.iter.func, 'static_range')
                 require(isinstance(stmt.target, ast.Name) and isinstance(stmt.iter, ast.Call)
-                        and (static or self.op(stmt.iter.func, 'ordered')) and len(stmt.iter.args) == 1
+                        and (static and len(stmt.iter.args) == 1
+                             or self.op(stmt.iter.func, 'ordered') and len(stmt.iter.args) in (1, 2))
                         and not stmt.iter.keywords and not stmt.orelse,
                         'expected an explicitly ordered loop', 'bench_unsupported')
                 name = stmt.target.id
                 require(name not in self.values and name not in self.views and name != self.namespace,
                         'loop index shadows a binding', 'generated_program_invalid')
-                bound = stmt.iter.args[0]
+                bound = stmt.iter.args[-1]
                 if static:
                     require(isinstance(bound, ast.Constant) and type(bound.value) is int,
                             'static_range requires an integer literal', 'generated_program_invalid')
-                checked = self.index(bound)
-                require(checked is not None, 'ordered loop needs a bounded integer extent', 'bench_unsupported')
-                code, (minimum, maximum) = checked
-                limit = (1 << 31) - 1 if len(self.coordinates) == self.sequential_owner_rank else 1024
-                require(0 <= minimum <= maximum <= limit and self.serial_depth < 4,
-                        'ordered loop bound is outside the supported range', 'bench_unsupported')
-                if maximum == 0:
+                start = self.index(stmt.iter.args[0]) if len(stmt.iter.args) == 2 else ('0', (0, 0))
+                stop = self.index(bound)
+                details = call_location(stmt.iter)
+                require(start is not None and stop is not None,
+                        'ordered loop needs bounded integer endpoints', 'bench_unsupported', **details)
+                first, first_range = start
+                last, last_range = stop
+                require(INDEX_MIN <= first_range[0] <= first_range[1] <= INDEX_MAX
+                        and INDEX_MIN <= last_range[0] <= last_range[1] <= INDEX_MAX,
+                        'ordered loop endpoint exceeds the signed index range', 'bench_unsupported',
+                        start_bounds=first_range, stop_bounds=last_range, **details)
+                if first_range[0] >= last_range[1]:
                     continue
                 saved = self.values.copy()
                 counter = self.fresh()
-                self.values[name] = (counter, 'index', (0, maximum - 1))
-                self.emit(f'for (int {counter} = 0; {counter} < {code}; ++{counter}) {{')
+                self.values[name] = (counter, 'index', (first_range[0], last_range[1] - 1))
+                self.emit(f'for (int {counter} = {first}; {counter} < {last}; ++{counter}) {{')
                 self.serial_depth += 1
                 self.indent += 1
                 self.statements(stmt.body, immutable)
@@ -450,6 +492,8 @@ class OrderedKernel:
                 'unsupported ordered execution domain', 'bench_unsupported')
         if size == 1:
             self.sequential_owner_rank = len(extents)
+        self.parallel_owner_rank = len(extents)
+        self.parallel_owners = tuple(name for name, extent in zip(self.coordinates, extents) if extent > 1)
         if not cpu:
             self.emit('int linear = blockIdx.x * blockDim.x + threadIdx.x;')
             self.emit(f'if (linear >= {size}) return;')
@@ -457,6 +501,11 @@ class OrderedKernel:
             stride = math.prod(extents[axis + 1:])
             self.emit(f'int {self.values[name][0]} = (linear / {stride}) % {extents[axis]};')
         self.statements(body)
+        for view in sorted(self.partial_inout):
+            unproven = [owner for owner in self.parallel_owners if not self.inout_projections[view][owner]]
+            require(not unproven, 'partial InOut access does not preserve independent parallel owners',
+                    'generated_program_invalid', diagnostic_code='ordered_inout_owner', view=view,
+                    owner_coordinates=list(self.parallel_owners), unproven_coordinates=unproven)
         require(self.written == {name for name, view in self.views.items() if view['mode'] != 'input'},
                 'ordered program must write all observable views', 'generated_program_invalid')
         params = ', '.join(f"{TYPES[view['dtype']]} *p{view['position']}" for view in self.views.values())

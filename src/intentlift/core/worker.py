@@ -2,7 +2,7 @@
 import json
 import sys
 from .compiler import CUDA_FRONTEND, compile_request, load_registry
-from .cuda_input import cuda_dependencies, parse
+from .cuda_input import batch_ingest, cuda_dependencies, discover, ingest, parse
 from .errors import LiftError
 from .frontend_compat import RULES_FILE, load_overloads
 from .frontend_rules import AST_RULES_FILE, load_ast_rules
@@ -13,6 +13,7 @@ EXTENSION_ERROR_KINDS = {
     "input_invalid", "boundary_required", "dsl_expression_obstacle",
     "infrastructure_failure", "environment_failure", "source_compile_failed",
 }
+FRONTEND_ACTIONS = {"parse", "cuda_dependencies", "discover", "ingest", "batch_ingest"}
 
 
 def main():
@@ -26,6 +27,12 @@ def main():
             result = {"ok": True, "parsed": program, "source_locations": locations}
         elif action == "cuda_dependencies":
             result = {"ok": True, "paths": cuda_dependencies(request["input"])}
+        elif action == "discover":
+            result = {"ok": True, **discover(request["input"], load_ast_rules(request["extension_root"]))}
+        elif action == "ingest":
+            result = {"ok": True, **ingest(request["input"], load_ast_rules(request["extension_root"]))}
+        elif action == "batch_ingest":
+            result = {"ok": True, **batch_ingest(request["input"], load_ast_rules(request["extension_root"]))}
         elif action == "inspect":
             registry, pipeline = load_registry(request["extension_root"])
             result = {"ok": True, **registry.describe(), "pipeline": pipeline}
@@ -36,16 +43,16 @@ def main():
             result = {"ok": True, **compile_request(request["parsed"], request["extension_root"])}
     except LiftError as exc:
         result = exc.record()
-        if action in {"parse", "cuda_dependencies"}:
+        if action in FRONTEND_ACTIONS:
             result.setdefault("stage", CUDA_FRONTEND["name"])
         elif not isinstance(exc.kind, str) or exc.kind not in EXTENSION_ERROR_KINDS:
             # Extension diagnostics must not become host control-flow signals.
             result["kind"] = "extension_invalid"
             result["details"]["reported_kind"] = str(exc.kind)
     except Exception as exc:
-        kind = "infrastructure_failure" if action in {"parse", "cuda_dependencies"} else "extension_invalid"
+        kind = "infrastructure_failure" if action in FRONTEND_ACTIONS else "extension_invalid"
         result = LiftError(kind, f"{type(exc).__name__}: {exc}").record()
-        if action in {"parse", "cuda_dependencies"}:
+        if action in FRONTEND_ACTIONS:
             result["stage"] = CUDA_FRONTEND["name"]
     json.dump(result, sys.stdout, allow_nan=False)
 

@@ -20,7 +20,7 @@ async def serve_async(dispatch):
     async def list_tools(ctx, params):
         return types.ListToolsResult(tools=[types.Tool(name=tool['name'], description=tool['description'],
                     inputSchema=tool['parameters'], annotations=types.ToolAnnotations(
-                    readOnlyHint=tool['name'] in {'task_context', 'inspect', 'read_file'},
+                    readOnlyHint=tool['name'] in {'task_context', 'inspect', 'read_file', 'read_cuda_source'},
                     destructiveHint=False, openWorldHint=False)) for tool in tools])
 
     async def call_tool(ctx, params):

@@ -122,7 +122,7 @@ class Interpreter:
         vs = []
         for off in range(p.offset, p.offset+p.width):
             if type(p.slot) is int:
-                need(self.abi[p.slot]['mode'] == 'input', 'SIMT reads require immutable input view')
+                need(self.abi[p.slot]['mode'] in {'input', 'inout'}, 'SIMT reads require an input-capable view')
                 v = self.g.node('read', p.base, (p.slot, off))
             else:
                 v = self.env[lane].get((p.slot, off))
@@ -140,7 +140,7 @@ class Interpreter:
         for off, z in zip(range(p.offset, p.offset+p.width), vs):
             need(self.g.dtype(z) == p.base, 'SIMT memory assignment dtype mismatch', expected=p.base, actual=self.g.dtype(z))
             if type(p.slot) is int:
-                need(not self.branch and self.abi[p.slot]['mode'] == 'output', 'SIMT symbolic global store unsupported')
+                need(not self.branch and self.abi[p.slot]['mode'] in {'output', 'inout'}, 'SIMT symbolic global store unsupported')
                 key = (p.slot, off)
                 need(key not in self.writes, 'SIMT output has multiple writes', slot=p.slot, address=off)
                 self.writes[key] = self.g.ref(z)
@@ -160,7 +160,13 @@ class Interpreter:
             if ck == 'ArrayToPointerDecay':
                 need(isinstance(v, Ptr) and self.pointer_type(t) == (v.base, v.width), 'invalid SIMT array decay')
                 return v
-            if ck == 'IntegralCast': return self.checked(self.integer(v), t)
+            if ck == 'IntegralCast':
+                iv = self.integer(v)
+                src_t = ty(cs[0])
+                if src_t == 'unsigned int' and t == 'int':
+                    iv %= (1 << 32)
+                    return iv - (1 << 32) if iv >= (1 << 31) else iv
+                return self.checked(iv, t)
             if ck == 'BitCast':
                 dest = self.pointer_type(t); src = self.pointer_type(ty(cs[0]))
                 need(isinstance(v, Ptr) and dest and src and dest[0] == src[0] == v.base and v.offset % dest[1] == 0,
@@ -396,6 +402,29 @@ def capture_simt(parsed):
             'expression':{'op':'simt_ssa', 'nodes':graph.nodes, 'stores':stores}}
 
 
+def capture_pointwise(parsed):
+    c = parsed['contract']; abi = c['parameters']; fn = parsed['function']
+    ps = [z for z in children(fn) if z.get('kind') == 'ParmVarDecl']
+    if len(ps) != len(abi) or not abi: return None
+    if not all(a['dtype'] == 'i32' and a['mode'] in {'input','output','inout'}
+               and ty(p) == 'int *' and a['name'] == p.get('name')
+               and len(a['shape']) == 1 and type(a['shape'][0]) is int and a['shape'][0] > 0
+               for p,a in zip(ps,abi)): return None
+    outs = [s for s,a in enumerate(abi) if a['mode'] != 'input']
+    if len(outs) != 1: return None
+    n = abi[outs[0]]['shape'][0]
+    if c['grid'] != [1,1,1] or c['block'] != [n,1,1] or c['shared_mem'] != 0: return None
+    body = next((z for z in children(fn) if z.get('kind') == 'CompoundStmt'), None)
+    if body is None or len(children(body)) != 1: return None
+    it = Interpreter(parsed, abi, ps); it.env = [{} for _ in range(n)]
+    it.statement(body, list(range(n)))
+    need(sorted(off for slot,off in it.writes if slot == outs[0]) == list(range(n)),
+         'SIMT pointwise output coverage is not exact', slot=outs[0])
+    return {'parameters': abi, 'shape': (n,), 'store': outs[0],
+            'expression': {'op': 'simt_pointwise_ssa', 'nodes': it.g.nodes,
+                           'stores': {outs[0]: tuple(it.writes[outs[0],i] for i in range(n))}}}
+
+
 def capture(parsed, context, registry):
     result = capture_simt(parsed)
     return result if result is not None else cooperative_records.dispatch(parsed, context, registry)
@@ -403,6 +432,33 @@ def capture(parsed, context, registry):
 
 def emit(program, context, registry):
     e = program['expression']
+    if e['op'] == 'simt_pointwise_ssa':
+        abi = program['parameters']; nodes = e['nodes']; stores = e['stores']
+        dirs = {'input':'In','output':'Out','inout':'InOut'}
+        anns = ', '.join('arg%d: I.%s[I.%s, %r]' % (s, dirs[a['mode']], a['dtype'], tuple(a['shape'])) for s,a in enumerate(abi))
+        lines = ['import intentdsl as I', '', '@I.kernel(fast_math=False, denormal_fp_math="ieee")', 'def lifted(%s):' % anns, '    for i in I.parallel(arg%d.dim(0)):' % program['store']]
+        live = set()
+        def visit(r):
+            if r.id in live: return
+            live.add(r.id)
+            for a in nodes[r.id][3]: visit(a)
+        for values in stores.values():
+            for r in values: visit(r)
+        def nm(r): return 'v%d' % r.id
+        for i,(op,t,meta,args) in enumerate(nodes):
+            if i not in live: continue
+            ns = [nm(a) for a in args]
+            if op == 'const': text = 'I.i32(%r)' % meta
+            elif op == 'binary': text = '(%s %s %s)' % (ns[0], meta, ns[1])
+            elif op == 'neg': text = '(-%s)' % ns[0]
+            elif op == 'select': text = '(%s if %s else %s)' % (ns[1], ns[0], ns[2])
+            elif op == 'read': text = 'arg%d[i]' % meta[0]
+            else: need(False, 'invalid pointwise SSA operation', op=op)
+            lines.append('        v%d = %s' % (i, text))
+        for s,values in stores.items():
+            text = select_ranges('i', ((j + 1, nm(value)) for j,value in enumerate(values)))
+            lines.append('        arg%d[i] = %s' % (s, text))
+        return '\n'.join(lines)+'\n'
     if e['op'] != 'simt_ssa': return cooperative_records.dispatch_emit(program, context, registry)
     abi = program['parameters']; nodes = e['nodes']; stores = e['stores']
     live = set()

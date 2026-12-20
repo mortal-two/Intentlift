@@ -2,6 +2,8 @@
 
 根据当前真实 CUDA Kernel 的编译或验证诊断，修改 CUDA → IntentDSL 编译器，补齐可组合的通用能力。匹配、转换和 DSL 生成由编译器执行。
 
+从原始 CUDA 推导可观察语义。核对 ABI、影响结果的类型转换和舍入、必要的求值顺序、访问地址与条件、读写和原子效果、同步可见性。用正式 IntentDSL 的已有操作及其组合表达这些要求。线程映射、私有或共享暂存、warp 或 PTX 指令、缓存提示、循环展开、辅助函数边界都可以在满足同一合同的前提下改写。参数名、关键局部变量和分支在有助于对照时可保留。
+
 ## 会话与权限
 
 - 每次会话从当前正式编译器开始。材料限于当前输入、当前编译器源码、现行规则和知识库，以及本会话的失败诊断。
@@ -12,7 +14,7 @@
 
 | 材料 | 工具及读取方式 |
 | --- | --- |
-| 当前输入与失败 | 读取实际 CUDA 和失败信息。`task_context` 提供 `request`、`cuda_source`、`failure` 和本会话 `observations`。 |
+| 当前输入与失败 | `task_context` 提供 `request`、`cuda_source`、`failure` 和本会话 `observations`。出现 `cuda_source_next` 时，用 `read_cuda_source(line, column)` 翻页。也可用当前源码的诊断行号直接定位，从第 1 列开始核对。 |
 | 现有编译器 | `inspect` 查看候选管线和组件，`read_file` 读取相关实现。可读取范围包括当前 CUDA 源文件、编译器和知识库。 |
 | 解析证据 | `cuda_ast(definition=-1, offset=0)` 列出定义，`definition=0` 读取入口，按 `next_offset` 翻页。按名字、类型及源码位置与失败诊断对照。Clang ID 仅在产生它的解析中有效。候选前端规则变更后重新解析。 |
 | 当前依赖 | `list_cuda_headers` 列出 Clang 实际使用的头文件，`read_cuda_header` 读取声明与实现。空 `query` 顺序分页，非空 `query` 匹配文件名或源码行的子串。CUDA SDK 和 TileLang 调用按声明绑定、当前依赖和已核对的语义转换。 |
@@ -24,8 +26,8 @@
 
 1. 从失败检查定位缺失能力。先读 `details.checks` 的扩展文件、函数及行号，再用 `details.compiler_route` 核对哪些组件退让、返回或报错。若错误引用 Clang 声明，用 `details.source_declarations` 核对同次解析中的名字、类型、位置及直接子节点。用 `details.input_structure` 补查参数、控制流和调用。
 2. 先核对参数个数、方向、类型和适用结构，再读取固定 ABI 槽位、循环子节点位置或执行转换专用的 AST 预处理。转换不适用时返回未匹配，原样交给已有阶段。包装的等价性在实际使用位置核对。
-3. 按 Clang AST 的声明绑定和完整算式，核对类型、操作、索引、控制流和 launch，确定转换的适用条件。只补可组合的通用能力。禁止按 Kernel 名称、路径、用例 ID、源码摘要、测试值或整段算子形态选择专用生成模板。已有组件无法覆盖组合时，可拆分循环域、地址映射和带类型表达式，通过同一份成员表示连接已有发射和回退机制。
-4. 用 `propose_changes` 按组提交文件。`content` 为完整文本时新增或替换文件，为 `null` 时删除现有扩展文件，并在同组更新需要调整的引用。用 `edit_extensions` 替换唯一匹配的文本，`new_text` 可为空以删除该段。路径相对于扩展目录。`functional_basis` 说明改动前后的能力及语义。`preservation_analysis` 说明正常管线的接入点、适用条件、读写检查位置、完整覆盖范围和无法证明时的回退。读写证明按 `knowledge/operators.md` 执行。
+3. 按 Clang AST 的声明绑定和完整算式，核对类型、操作、索引、控制流、地址效果和 launch，确定转换的适用条件。只补可组合的通用能力。可以把 CUDA 专有实现形式改写成已有 DSL 组合，但不得改变可观察语义，也不得按 Kernel 名称、路径、用例 ID、源码摘要、测试值或整段算子形态选择专用生成模板。已有组件无法覆盖组合时，可拆分循环域、地址映射和带类型表达式，通过同一份成员表示连接已有发射和回退机制。
+4. 用 `propose_changes` 按组提交文件。`content` 为完整文本时新增或替换文件，为 `null` 时删除现有扩展文件，并在同组更新需要调整的引用。用 `edit_extensions` 替换唯一匹配的文本，`new_text` 可为空以删除该段。路径相对于扩展目录。`functional_basis` 说明改动前后的能力及语义。`preservation_analysis` 说明正常管线的接入点、源行为如何对应到 DSL、改写成立的条件、全域读写检查和无法证明时的回退。读写证明按 `knowledge/operators.md` 执行。
 5. 两种修改工具在实际变更后均自动重新编译当前 CUDA 并执行内置检验。宿主只复验当前 Kernel。也可用 `compile` 单独编译，或用 `validate` 重新编译并复验。
 6. 编译或验证结果通过 `attempt` 标识本次产物。大产物返回预览和行数，用 `read_generated` 按该 `attempt`、诊断行号和列号读取 DSL。下标范围证明失败时，核对视图、范围和表达式，在编译器中保留源守卫或使用已证明等价的坐标计算。
 
@@ -42,6 +44,8 @@
 | `parsed["constants"]` | 按引用 ID 绑定的可达源文件内常量及初始化式。按声明和实参类型证明可折叠。 |
 
 调用已绑定而定义缺失时，用 `cuda_ast` 核对引用和定义列表，再用 `inspect` 查看 `frontend_ast`，通过 `frontend_ast.json` 扩充收集规则。
+
+`cuda_entry_binding` 表示合同指定的入口已经在 Clang AST 中唯一定位，但 `frontend_ast.json` 的 `entry_containers` 规则未覆盖其外层声明。读取 `details.candidates`、`details.selected_symbol` 和当前规则，再按 AST 声明种类补充遍历规则。合同指定的入口和模板实例由固定前端核验。
 
 | 规则字段 | 用途 |
 | --- | --- |
@@ -60,9 +64,9 @@
 - 新表示通过 `registry.representation(name, verifier)` 注册，新阶段通过 `registry.stage(name, consumes, produces, run)` 注册，二元运算可通过 `registry.binary_operator(cuda, intent, spelling)` 注册。转换核对类型和适用范围。
 - 已有分派入口可用 `registry.run_component(function, *args)` 记录实际调用。`return registry.decline(reason)` 保留未匹配的 `None` 返回值，`registry.note_route(reason)` 记录已有分支的转交原因。
 - 公开组件提供 `register(registry)`，仅供相对导入的辅助文件使用 `_` 开头的文件名。
-- 保留显式转换、浮点求值顺序、每次舍入和特殊值语义。使用原始 ABI 的 `I.In`、`I.Out`、`I.InOut`，禁用 fast math 并保留 IEEE 次正规数。
+- 使用原始 ABI 的 `I.In`、`I.Out`、`I.InOut`。禁用 fast math 并保留 IEEE 次正规数。
 - 用 `extensions/_dsl_emit.py` 的 `parallel_headers(view, coordinates)` 生成并行域，边界来自输出视图的 `.dim(axis)`。各输出在自己的域写回，支持逐行统计量与内层逐元素输出。标量执行器支持 `grouped=True` 的元组坐标。具体语法见 `knowledge/operators.md`。
-- 有序循环需要外层所有者域。已有视图的某维大小为 1 时，可用 `I.parallel(view.dim(axis))` 建立唯一所有者，再用 `I.ordered(stop)` 表达源码已证明的有序状态推进。两套标量执行器支持该域内对多个视图有界写回并保留原地读写顺序。编译器证明顺序重写覆盖可观测效果，并核对多成员或嵌套域的完整坐标和写入所有权。
+- 需要固定逻辑顺序或有状态依赖时，使用外层所有者域和 `I.ordered`。已有视图某维大小为 1 时，可用 `I.parallel(view.dim(axis))` 建立唯一所有者。两套标量执行器支持有序域内对多个视图有界写回并保留原地读写顺序。顺序可改时按 `knowledge/reductions.md` 核对数值和成员范围，多成员或嵌套域仍须核对完整坐标和写入所有权。
 - 已证明的静态坐标域需要分段选择表达式时，用 `extensions/_dsl_emit.py` 的 `select_ranges(coordinate, alternatives)`。传入按坐标排序的 `(exclusive_end, value_expression)`，维持对数嵌套深度，避免超过 Python 解析深度。
 
 ## 诊断与停止
@@ -85,4 +89,4 @@
 | 代码与失败实质相同，且没有有依据的新下一步 | 调用 `stop(kind="no_progress", ...)`。迭代无固定次数上限，修改和验证顺序执行。 |
 | 收到 `review_agent_stop` | 核对所述下一步。能在本会话验证时提交改动，再读取新诊断。无法验证时说明缺失的具体证据并再次报告停止。 |
 | 原始 CUDA 超差、参考缺失、工具链、设备、执行器或 API 故障 | 由宿主停止。执行器子集缺失使用 `bench_unsupported`。 |
-| 明确 DSL 表达障碍 | 先尝试已有 DSL 操作组合，指出具体语义障碍并排除等价表达后调用 `stop(kind="dsl_expression_obstacle", ...)`。 |
+| 明确 DSL 表达障碍 | 先尝试已有 DSL 操作组合。只有语义确实无法表达时，列出必须保留的源行为、核对过的 DSL 组合及缺少的表达能力，然后调用 `stop(kind="dsl_expression_obstacle", ...)`。正式 DSL 已能表达时，按实际诊断定位 Lift 映射、独立执行器或目标出口。 |

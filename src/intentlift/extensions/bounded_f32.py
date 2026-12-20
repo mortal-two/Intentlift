@@ -171,6 +171,10 @@ def capture_f32(parsed,context,registry):
                     return node('math2','maximum_num',vs[0][1],vs[1][1])
                 if name in {'rsqrtf','expf'}:
                     need(sig=='float (float)' and t=='float' and len(args)==1 and ty(args[0])=='float','unsupported math signature',signature=sig);a=value(args[0]);need(isv(a),'math argument must be f32');return node('math',{'rsqrtf':'rsqrt','expf':'exp'}[name],a[1])
+                if name=='tanhf':
+                    need(sig=='float (float)' and t=='float' and len(args)==1 and ty(args[0])=='float' and d.get('id') not in parsed.get('device_functions',{}),'unsupported f32 tanh signature',signature=sig)
+                    a=value(args[0]);need(isv(a),'tanh argument must be f32')
+                    return node('math','tanh',a[1])
                 if name in {'make_float2','make_ulonglong4'}:
                     expected='float2 (float, float)' if name=='make_float2' else 'ulonglong4 (unsigned long long, unsigned long long, unsigned long long, unsigned long long)';at='float' if name=='make_float2' else 'unsigned long long';count=2 if name=='make_float2' else 4
                     need(sig==expected and t==('float2' if count==2 else 'ulonglong4') and len(args)==count and all(ty(a)==at for a in args),'unsupported vector construction signature',signature=sig)
