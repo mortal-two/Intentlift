@@ -85,7 +85,8 @@ def compare(actual, expected, policy):
         return mismatch(actual, reference, nonfinite_bad, 'hard_nan_inf',
                         nonfinite_mismatch_count=int(nonfinite_bad.sum()))
 
-    details = {'nonfinite_mismatch_count': 0}
+    details = {'nonfinite_mismatch_count': 0, 'has_fp64_reference': fp64 is not None,
+               'has_dual_reference': expected.dual_reference}
     with np.errstate(over='ignore', divide='ignore', invalid='ignore'):
         difference = np.abs(a[finite] - ref[finite])
         magnitude = np.abs(ref[finite])
@@ -120,7 +121,7 @@ def compare(actual, expected, policy):
             details.update(compiled_rmse=json_number(error_rms), reference_rmse=json_number(ref_rms),
                            compiled_max_abs=json_number(error_max), reference_max_abs=json_number(ref_max),
                            k_multiplier=k)
-            if (bad.any() and np.isfinite([error_rms, ref_rms, error_max, ref_max]).all()
+            if (bad.any() and np.isfinite([error_rms, ref_rms, error_max, ref_max, slack]).all()
                     and error_rms <= k * ref_rms + slack and error_max <= 10 * ref_max + slack):
                 return mismatch(actual, reference, np.zeros_like(bad), 'dynamo_same', **details)
     criterion = 'override_assert_close' if override else 'dtype_assert_close'
@@ -129,3 +130,23 @@ def compare(actual, expected, policy):
 
 def json_number(value):
     return value if np.isfinite(value) else str(value)
+
+
+def validation_verdict(conditions):
+    failed = []
+    failed_outputs = 0
+    for condition in conditions:
+        for output in condition['outputs']:
+            if output['passed']:
+                continue
+            failed_outputs += 1
+            if len(failed) < 4:
+                failed.append({'condition': condition['condition'], **output})
+    return {
+        'cuda_passed': all(output['cuda']['passed'] for row in conditions for output in row['outputs']),
+        'dsl_passed': all(output['dsl']['passed'] for row in conditions for output in row['outputs']),
+        'conditions': len(conditions),
+        'passed_conditions': sum(row['passed'] for row in conditions),
+        'failed_outputs': failed_outputs,
+        'first_failed_outputs': failed,
+    }

@@ -8,8 +8,9 @@ from .errors import require
 from .math_ops import MATH_OPERATIONS, call_location, check_math_call
 
 
-TYPES = {'f16': '__half', 'bf16': '__nv_bfloat16', 'f32': 'float', 'i8': 'int8_t',
-         'u8': 'uint8_t', 'i32': 'int', 'i64': 'int64_t', 'index': 'int', 'bool': 'bool'}
+TYPES = {'f16': '__half', 'bf16': '__nv_bfloat16', 'f32': 'float', 'f64': 'double',
+         'i8': 'int8_t', 'u8': 'uint8_t', 'i16': 'int16_t', 'i32': 'int',
+         'i64': 'int64_t', 'index': 'int', 'bool': 'bool'}
 UNSIGNED_TYPES = {'i32': 'unsigned', 'i64': 'uint64_t'}
 BINARY = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/'}
 NARROW_BINARY = {ast.Add: '__hadd', ast.Mult: '__hmul'}
@@ -18,13 +19,19 @@ INDEX_MIN, INDEX_MAX = -(1 << 31), (1 << 31) - 1
 COMPARE = {ast.Lt: '<', ast.LtE: '<=', ast.Gt: '>', ast.GtE: '>=', ast.Eq: '==', ast.NotEq: '!='}
 FLOAT_CASTS = {('f16', 'f32'): '__half2float', ('f32', 'f16'): '__float2half_rn',
                ('bf16', 'f32'): '__bfloat162float', ('f32', 'bf16'): '__float2bfloat16_rn'}
+NATIVE_CASTS = {('f32', 'f64'), ('f64', 'f32'), ('index', 'i32'), ('index', 'i64'),
+                ('i8', 'i32'), ('u8', 'i32'), ('index', 'f32'), ('i32', 'f32'), ('i64', 'f32')}
+CUDA_BITCASTS = {('f32', 'i32'): '__float_as_int', ('i32', 'f32'): '__int_as_float',
+                 ('f64', 'i64'): '__double_as_longlong', ('i64', 'f64'): '__longlong_as_double'}
+FLOAT_ARITHMETIC = {'f32', 'f64'}
 
 
 class OrderedKernel:
-    def __init__(self, namespace, function, views):
+    def __init__(self, namespace, function, views, *, cpu=False):
         self.namespace = namespace
         self.function = function
         self.views = views
+        self.cpu = cpu
         self.coordinates = []
         self.values = {}
         self.written = set()
@@ -178,6 +185,8 @@ class OrderedKernel:
         if isinstance(node, ast.Name):
             raise LiftError('generated_program_invalid', 'ordered expression reads an unbound local',
                             name=node.id, line=node.lineno, column=node.col_offset + 1)
+        if isinstance(node, ast.Constant) and type(node.value) is bool:
+            return ('true' if node.value else 'false'), 'bool'
         if isinstance(node, ast.Constant) and type(node.value) is float:
             from .dsl import f32_literal
             return float(f32_literal(node)).hex() + 'f', 'f32'
@@ -187,7 +196,7 @@ class OrderedKernel:
             return 'CUDART_INF_F', 'f32'
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             code, dtype = self.expression(node.operand)
-            if dtype != 'f32':
+            if dtype not in FLOAT_ARITHMETIC:
                 details = {'operator': '-', 'operand_type': dtype, 'line': node.lineno,
                            'column': node.col_offset + 1}
                 if dtype == 'f16':
@@ -214,13 +223,14 @@ class OrderedKernel:
                 return (f'static_cast<{TYPES[ltype]}>('
                         f'static_cast<{unsigned}>({left}) {operator} '
                         f'static_cast<{unsigned}>({right}))', ltype)
-            require(ltype == 'f32', 'ordered arithmetic operator is unsupported for this type',
+            require(ltype in FLOAT_ARITHMETIC, 'ordered arithmetic operator is unsupported for this type',
                     'bench_unsupported', **details)
-            return f'({left} {operator} {right})', 'f32'
+            return f'({left} {operator} {right})', ltype
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in COMPARE:
             left, ltype = self.expression(node.left)
             right, rtype = self.expression(node.comparators[0])
-            require(ltype == rtype and ltype in {'f32', 'i32', 'i64', 'index'}, 'comparison type mismatch', 'generated_program_invalid')
+            require(ltype == rtype and ltype in FLOAT_ARITHMETIC | {'i32', 'i64', 'index'},
+                    'comparison type mismatch', 'generated_program_invalid')
             return f'({left} {COMPARE[type(node.ops[0])]} {right})', 'bool'
         if isinstance(node, ast.IfExp):
             cond, ctype = self.expression(node.test)
@@ -269,38 +279,46 @@ class OrderedKernel:
             return f'({value})', 'i32'
         if self.op(node.func, 'cast') and len(node.args) == 2:
             code, source = self.expression(node.args[0])
-            if self.op(node.args[1], source):
+            target = self.dtype_tag(node.args[1])
+            if target == source:
                 return code, source
-            for (original_type, target), conversion in FLOAT_CASTS.items():
-                if source == original_type and self.op(node.args[1], target):
-                    return f'{conversion}({code})', target
-            if self.op(node.args[1], 'i32') and source in {'index', 'i8', 'u8'}:
-                return f'static_cast<int>({code})', 'i32'
-            if self.op(node.args[1], 'i64') and source == 'index':
-                return f'static_cast<int64_t>({code})', 'i64'
-            if self.op(node.args[1], 'f32') and source in {'index', 'i32', 'i64'}:
-                return f'static_cast<float>({code})', 'f32'
-            if self.op(node.args[1], 'i32') and source == 'f32':
+            conversion = FLOAT_CASTS.get((source, target))
+            if conversion is not None:
+                return f'{conversion}({code})', target
+            if (source, target) in NATIVE_CASTS:
+                return f'static_cast<{TYPES[target]}>({code})', target
+            if (source, target) == ('f32', 'i32'):
                 return f'__float2int_rz({code})', 'i32'
             raise LiftError('bench_unsupported', 'unsupported ordered cast', source_dtype=source,
                             target_dtype=ast.unparse(node.args[1])[:120], **call_location(node))
+        if self.op(node.func, 'bitcast'):
+            require(len(node.args) == 2, 'I.bitcast requires a value and dtype',
+                    'generated_program_invalid', **call_location(node))
+            code, source = self.expression(node.args[0])
+            target = self.dtype_tag(node.args[1])
+            conversion = CUDA_BITCASTS.get((source, target))
+            require(conversion is not None, 'I.bitcast requires matching integer and float widths',
+                    'generated_program_invalid', source_dtype=source, target_dtype=target, **call_location(node))
+            if self.cpu:
+                return f'__builtin_bit_cast({TYPES[target]}, {code})', target
+            return f'static_cast<{TYPES[target]}>({conversion}({code}))', target
         raise LiftError('bench_unsupported', 'unsupported ordered DSL call', **call_location(node))
+
+    def dtype_tag(self, node):
+        if isinstance(node, ast.Attribute) and self.op(node, node.attr):
+            return 'bool' if node.attr == 'bool_' else node.attr
+        return None
 
     def math_call(self, operation, node):
         check_math_call(operation, node, LiftError)
         operands = [self.expression(arg) for arg in node.args]
         operand_types = [dtype for _, dtype in operands]
-        expected = operation.scalar_operand_type
-        if expected is not None and any(dtype != expected for dtype in operand_types):
-            details = call_location(node)
-            raise LiftError('generated_program_invalid', f"{details['callee']} requires {expected} scalar operands",
-                            expected_operand_type=expected, operand_types=operand_types, **details)
         if any(dtype != 'f32' for dtype in operand_types):
             details = call_location(node)
-            raise LiftError('bench_unsupported', f"{details['callee']} is only implemented for f32 operands",
-                            operand_types=operand_types, **details)
+            raise LiftError('generated_program_invalid', f"{details['callee']} requires f32 scalar operands",
+                            expected_operand_type='f32', operand_types=operand_types, **details)
         args = ', '.join(code for code, _ in operands)
-        return f'{operation.native}({args})', 'f32'
+        return f'{operation.native}({args})', operation.result_type
 
     def conditional_value(self, predicate, expression, taken, lower=None, unreachable=None):
         """Refine simple signed bounds in each executable arm of a selection."""
@@ -470,7 +488,7 @@ class OrderedKernel:
                 require(dtype == previous and bound is None, 'cannot retype a local or change an index', 'generated_program_invalid')
                 self.emit(f'{dest} = {source};')
 
-    def lower(self, cpu=False):
+    def lower(self):
         body, extents = self.function.body, []
         while len(body) == 1 and self.parallel(body[0]):
             loop = body[0]
@@ -494,7 +512,7 @@ class OrderedKernel:
             self.sequential_owner_rank = len(extents)
         self.parallel_owner_rank = len(extents)
         self.parallel_owners = tuple(name for name, extent in zip(self.coordinates, extents) if extent > 1)
-        if not cpu:
+        if not self.cpu:
             self.emit('int linear = blockIdx.x * blockDim.x + threadIdx.x;')
             self.emit(f'if (linear >= {size}) return;')
         for axis, name in enumerate(self.coordinates):
@@ -509,7 +527,7 @@ class OrderedKernel:
         require(self.written == {name for name, view in self.views.items() if view['mode'] != 'input'},
                 'ordered program must write all observable views', 'generated_program_invalid')
         params = ', '.join(f"{TYPES[view['dtype']]} *p{view['position']}" for view in self.views.values())
-        if cpu:
+        if self.cpu:
             require(not any(self.op(node, 'bf16') for node in ast.walk(self.function)),
                     'native CPU backend does not implement bfloat16', 'bench_unsupported')
             lines = '\n'.join('    ' + line for line in self.lines)

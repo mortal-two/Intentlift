@@ -36,6 +36,8 @@ def main():
     parser.add_argument('--dsl-backend', choices=('cuda', 'cpu'), default='cuda')
     parser.add_argument('--model', help='Override the selected backend model configuration')
     parser.add_argument('--agent-backend', choices=tuple(BACKENDS), default='api')
+    parser.add_argument('--stop-on-agent-api-failure', action='store_true',
+                        help='Return to the caller on the first reported Agent API failure')
     parser.add_argument('--run-root', help='Optional parent for temporary work; each run is removed on completion')
     parser.add_argument('--output', help='Explicit destination for the validated IntentDSL deliverable')
     parser.add_argument('--dsl', help='IntentDSL file to check with the validate action')
@@ -116,7 +118,8 @@ def main():
                 result = validator.validate(args.dsl, work / 'validation')
             else:
                 request = {**prepare_request(validator, args.clang, args.cuda_path), 'extension_root': str(EXTENSIONS)}
-                result = run_with_retries(request, validator, work, args.model, args.agent_backend)
+                result = run_with_retries(request, validator, work, args.model, args.agent_backend,
+                                          stop_on_agent_api_failure=args.stop_on_agent_api_failure)
                 agent_status = {key: result[key] for key in ('agent_invoked', 'agent_attempts', 'agent_backend')
                                 if key in result}
                 if result.get('ok'):
@@ -130,6 +133,8 @@ def main():
                         result['output'] = str(destination)
                     else:
                         result['dsl'] = validated.read_text()
+    except KeyboardInterrupt:
+        result = LiftError('interrupted', 'Intentlift execution was interrupted').record()
     except LiftError as exc:
         result = exc.record()
     except Exception as exc:

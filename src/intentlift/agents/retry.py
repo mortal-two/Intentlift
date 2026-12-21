@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 
 from ..core.errors import LiftError, failure_diagnostic, with_compiler_route
 from ..core.sandbox import compiler_worker
+from .config import API_FAILURE_KINDS
 from .host import AgentHost, REPAIR_KINDS
 
 
@@ -72,7 +73,7 @@ def retryable(result, attempts):
     return kind in REPAIR_KINDS
 
 
-def run_with_retries(request, validator, work, model, backend):
+def run_with_retries(request, validator, work, model, backend, *, stop_on_agent_api_failure=False):
     attempts = []
     exhausted = False
     original_checked = False
@@ -107,6 +108,8 @@ def run_with_retries(request, validator, work, model, backend):
                 result = exc.record()
                 break
 
+        if stop_on_agent_api_failure and result['kind'] in API_FAILURE_KINDS:
+            break
         # An external MCP client owns its connection and starts its own next session.
         if len(attempts) != number or backend == 'mcp' or not retryable(result, attempts):
             break

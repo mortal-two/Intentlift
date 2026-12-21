@@ -13,8 +13,8 @@ class ChatCompletionsBackend:
 
     def connect(self):
         from openai import OpenAI
-        require(self.model, 'set --model or OPENAI_MODEL', 'configuration_failure')
-        require(os.environ.get('OPENAI_API_KEY'), 'OPENAI_API_KEY required', 'configuration_failure')
+        require(self.model, 'set --model or OPENAI_MODEL', 'api_configuration')
+        require(os.environ.get('OPENAI_API_KEY'), 'OPENAI_API_KEY required', 'api_authentication')
         self.client = OpenAI(max_retries=0, timeout=float(os.environ.get('LIFT_API_TIMEOUT', '600')))
 
     def start(self, instructions, context):

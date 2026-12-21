@@ -40,6 +40,7 @@ def capture_rows(parsed):
     check(math.prod(grid)*math.prod(block)<=4096 and rows*width<=65536)
     check(any(n.get('kind')=='CallExpr' and qual_type(n)=='void' for n in walk(fn)))
     functions=parsed.get('device_functions',{})
+    check(not any(z.get('kind') in {'CUDASharedAttr','CUDADeviceAttr'} for f in [fn,*functions.values()] for body in children(f) if body.get('kind')=='CompoundStmt' for z in walk(body)))
     traces=[];covered=set();budget=[0]
     for bc in itertools.product(*(range(z) for z in grid)):
       for tc in itertools.product(*(range(z) for z in block)):
@@ -66,6 +67,7 @@ def capture_rows(parsed):
                     return bounded(v%2**32 if ty=='unsigned int' else v,ty)
                 if ck=='IntegralToFloating':
                     check(ty=='float' and src in INT);v=value(xs[0],env)
+                    check(type(v)==int and abs(v)<=2**24)
                     return add('literal',float(v))
                 raise Unmatched()
             if k=='IntegerLiteral':
@@ -170,6 +172,11 @@ def capture_rows(parsed):
         else:traces.append(trace)
     check(covered==set(range(rows)))
     return {'parameters':abi,'shape':abi[out]['shape'],'store':out,'expression':{'op':'serial_rows','trace':traces[0]}}
+
+def capture_private_rows(parsed,context,registry):
+    """Optional row-trace compression; mismatches retain the normal fallback."""
+    try:return capture_rows(parsed)
+    except Unmatched:return registry.decline('No uniform independent private row trace')
 
 def capture(parsed,context,registry):
     try:return capture_rows(parsed)

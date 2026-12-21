@@ -61,6 +61,11 @@ class Interpreter(S.Interpreter):
         return super().loc(x,l)
     def val(self,x,l):
         k=x.get('kind');cs=children(x)
+        if k=='UnaryOperator' and x.get('opcode')=='&':
+            need(len(cs)==1 and self.pointer_type(ty(x))==('float',1),'shared address-of type')
+            kind,p=self.loc(cs[0],l)
+            need(kind=='memory','address-of requires memory')
+            return p
         if k=='PseudoObjectExpr':
             refs={(z.get('referencedDecl',{}).get('name'),qual_type(z)) for z in walk(x) if z.get('kind')=='DeclRefExpr'}
             members={z.get('name') for z in walk(x) if z.get('kind')=='MemberExpr'}
@@ -149,7 +154,13 @@ class Interpreter(S.Interpreter):
                     slot=('static_shared',d['id']);self.arrays[slot]=('float',1);self.shared_scalars.add(d['id'])
                     for l in active:self.env[l][d['id']]=S.Ptr(slot,0,1,'float')
                     continue
-                if t=='float[]' and d.get('storageClass')=='extern' and [z.get('kind') for z in init]==['CUDASharedAttr']:
+                if t=='float[]' and d.get('storageClass')=='extern' and sum(z.get('kind')=='CUDASharedAttr' for z in init)==1 and all(z.get('kind') in {'CUDASharedAttr','AlignedAttr'} for z in init):
+                    for attr in init:
+                        if attr.get('kind')=='AlignedAttr':
+                            ac=children(attr)
+                            need(len(ac)==1,'shared alignment arity')
+                            alignment=self.integer(self.val(ac[0],active[0]))
+                            need(alignment>=4 and alignment&(alignment-1)==0,'shared scalar alignment')
                     n=self.c['shared_mem'];need(type(n)is int and n>0 and n%4==0,'dynamic scalar shared extent')
                     slot=('dynamic_shared',);self.arrays[slot]=('float',n//4)
                     for l in active:self.env[l][d['id']]=S.Ptr(slot,0,1,'float')
@@ -181,6 +192,8 @@ class Interpreter(S.Interpreter):
         if k=='NullStmt':return
         if k=='CallExpr':
             f,args=callee(x);d=callee_declaration(f)
+            from . import _tl_scan
+            if _tl_scan.lower(self,x,active):return
             if d['name']=='__syncthreads':
                 need(qual_type(d)=='void ()' and not args and not self.branch and active==list(range(math.prod(self.c['block']))),'divergent block barrier')
                 self.readers.clear();self.writers.clear();return

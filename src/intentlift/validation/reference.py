@@ -42,14 +42,23 @@ def softmax(a):
 
 
 def attention(k, q, v):
-    root = np.sqrt(q.shape[-1])
-    kt = k.swapaxes(-1, -2)
-    score = (q @ kt) / root
-    w = weights(score)
-    # The input kernel explicitly narrows the weights for PV, while the
-    # denominator uses the weights before that conversion.
-    rounded = w.astype(np.float16).astype(np.float64)
-    return (rounded @ v) / np.sum(w, axis=-1, keepdims=True)
+    # The source has separate multiply, add and scaling operations. In
+    # particular, subtracting before scaling changes FP16 weight rounding.
+    score = ordered_product(q, k.swapaxes(-1, -2))
+    log2_scale = np.float32(np.log2(np.e) / np.sqrt(q.shape[-1]))
+    peak = np.max(score, axis=-1, keepdims=True)
+    w = np.exp2(score * log2_scale - peak * log2_scale)
+    rounded = w.astype(np.float16).astype(q.dtype)
+    mass = np.cumsum(w, axis=-1)[..., -1:]
+    return ordered_product(rounded, v) / mass
+
+
+def ordered_product(lhs, rhs):
+    """Accumulate a contraction in increasing inner-axis order on the CPU."""
+    result = np.zeros((*lhs.shape[:-1], rhs.shape[-1]), dtype=lhs.dtype)
+    for inner in range(lhs.shape[-1]):
+        result += lhs[..., inner:inner + 1] * rhs[..., inner:inner + 1, :]
+    return result
 
 
 def convolution(data, filt):
@@ -72,7 +81,7 @@ def row_dot(a, b):
 
 
 def gelu_bias_half(a, bias):
-    value = (a + bias).astype(np.float16).astype(np.float64)
+    value = (a + bias).astype(np.float16).astype(a.dtype)
     cubic = float(np.float32(0.044715))
     scale = float(np.float32(0.79788456))
     return 0.5 * value * (1 + np.tanh(scale * (value + cubic * value**3)))
@@ -176,9 +185,9 @@ OPERATIONS = {
 # independent error limits even for operations that often agree exactly.
 EXACT = {'abs', 'cast_i32', 'clamp', 'concat_axis1', 'copy', 'max', 'min', 'neg', 'relu',
          'relu_gradient', 'row_max', 'select', 'topk_masked', 'transpose', 'upsample_nearest'}
-INTEGER_DTYPES = {'i8': np.int8, 'u8': np.uint8, 'i32': np.int32, 'i64': np.int64}
-FLOAT_DTYPES = {'f16': np.float16, 'bf16': bfloat16, 'f32': np.float32}
-STORAGE_DTYPES = {**FLOAT_DTYPES, **INTEGER_DTYPES}
+INTEGER_DTYPES = {'i8': np.int8, 'u8': np.uint8, 'i16': np.int16, 'i32': np.int32, 'i64': np.int64}
+FLOAT_DTYPES = {'f16': np.float16, 'bf16': bfloat16, 'f32': np.float32, 'f64': np.float64}
+STORAGE_DTYPES = {**FLOAT_DTYPES, **INTEGER_DTYPES, 'bool': np.bool_}
 SNAPSHOTS = Path(__file__).with_name('reference_snapshots.json')
 
 
@@ -197,28 +206,44 @@ def validation_reference(digest, parameters):
             outputs[str(p['position'])] = default_policy(STORAGE_DTYPES[dtype])
     inputs = [p for p in parameters if p['mode'] != 'output']
     arithmetic = 'int64' if all(p['dtype'] in INTEGER_DTYPES for p in inputs) else 'float64'
-    return {'operation': operation, 'arithmetic': arithmetic, 'outputs': outputs}
+    reference = {'operation': operation, 'arithmetic': arithmetic, 'outputs': outputs}
+    # Registered floating snapshots compute in FP32 or narrower storage with
+    # explicit casts. A second CPU evaluation supplies work-precision results
+    # without using either program under test as the error baseline.
+    if (all(p['dtype'] in {'f16', 'bf16', 'f32'} for p in inputs)
+            and all(p['dtype'] != 'f64' for p in parameters)
+            and any(policy['mode'] == 'dtype_default' for policy in outputs.values())):
+        reference['working_arithmetic'] = 'float32'
+    return reference
 
 
 def evaluate(contract, values, storage_dtypes):
-    """Evaluate from ABI inputs alone, then round once to the output storage type."""
+    """Evaluate independent references from the original stored ABI inputs."""
     reference = contract['validation']['reference']
     operation = reference['operation']
     output = [p for p in contract['parameters'] if p['mode'] != 'input']
-    args = [values[slot].astype(reference['arithmetic']) for slot in sorted(values)]
-    if operation == 'topk_masked':
-        args.append(output[0]['shape'][1])
-    with np.errstate(over='ignore', under='ignore', invalid='ignore', divide='ignore'):
+    def compute(arithmetic):
+        args = [values[slot].astype(arithmetic) for slot in sorted(values)]
+        if operation == 'topk_masked':
+            args.append(output[0]['shape'][1])
         results = OPERATIONS[operation](*args)
         if not isinstance(results, tuple):
             results = (results,)
         require(len(results) == len(output), 'reference output count differs from the ABI')
+        return results
+
+    with np.errstate(over='ignore', under='ignore', invalid='ignore', divide='ignore'):
+        high = compute(reference['arithmetic'])
+        working = reference.get('working_arithmetic')
+        stored = compute(working) if working is not None else high
         expected = {}
-        for parameter, result in zip(output, results):
+        for parameter, result, high_result in zip(output, stored, high):
             shape = parameter['shape']
-            raw = np.asarray(result)
-            require(raw.size == np.prod(shape), 'reference output extent differs from the ABI')
-            value = np.asarray(raw, dtype=storage_dtypes[parameter['dtype']]).reshape(shape)
-            fp64 = raw.astype(np.float64, copy=False).reshape(shape) if raw.dtype.kind == 'f' else None
-            expected[parameter['position']] = Expected(value, fp64_value=fp64)
+            slot = parameter['position']
+            dual = working is not None and reference['outputs'][str(slot)]['mode'] == 'dtype_default'
+            chosen = result if dual else high_result
+            require(np.size(chosen) == np.prod(shape), 'reference output extent differs from the ABI')
+            value = np.asarray(chosen, dtype=storage_dtypes[parameter['dtype']]).reshape(shape)
+            fp64 = np.asarray(high_result, dtype=np.float64).reshape(shape) if dual else None
+            expected[slot] = Expected(value, fp64_value=fp64, dual_reference=dual)
         return expected

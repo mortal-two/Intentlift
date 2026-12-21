@@ -50,7 +50,9 @@ def normalize(abi, graph, stores):
 def emit(p):
     abi=p['parameters'];shape=p['shape'];s=p['store'];e=p['expression'];values=e['uniform_values'];nodes=e['nodes']
     domains=e['uniform_domains']
-    axes=[j for j,ds in enumerate(domains) if len(ds)>1]+[len(shape)-1]
+    # Full axes include extent-one dimensions: Out stores must carry the
+    # complete parallel coordinate even when that coordinate is unique.
+    axes=[j for j,ds in enumerate(domains) if len(ds)==shape[j]]+[len(shape)-1]
     coords=tuple('c'+str(j) if j in axes else str(domains[j][0]) for j in range(len(shape)))
     anns=', '.join(f"arg{i}: I.{'In' if a['mode']=='input' else 'InOut' if a['mode']=='inout' else 'Out'}[I.{a['dtype']}, {tuple(a['shape'])}]" for i,a in enumerate(abi))
     lines=['import intentdsl as I','','@I.kernel(fast_math=False, denormal_fp_math="ieee")',f'def lifted({anns}):',*parallel_headers('arg'+str(s),tuple(coords[j] for j in axes),axes=axes)]

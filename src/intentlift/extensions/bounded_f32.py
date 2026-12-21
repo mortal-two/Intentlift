@@ -13,7 +13,7 @@ from . import simt_members
 def need(ok,message,**details):
     require(ok,message,kind='capability_missing',**details)
 def ty(x):
-    return ((x.get('type') or {}).get('desugaredQualType') or qual_type(x) or '').replace('__restrict','').removeprefix('const ').strip()
+    return ((x.get('type') or {}).get('desugaredQualType') or qual_type(x) or '').replace('__restrict','').removeprefix('const ').strip().removesuffix('const').strip()
 def lanes(t):
     if t in {'float','int','unsigned int','unsigned long'}:return 1
     if t in {'float2','unsigned long long'}:return 2
@@ -56,6 +56,7 @@ def capture_f32(parsed,context,registry):
     def run(bc,tc):
         env={key:ptr('parameter',key,0,'float *') for key in ids};memory={};counter=[0]
         parameters={key:ptr('global',slot,0,'float') for key,slot in ids.items()}
+        dynamic_depth=[0];call_stack=[]
         launch={'blockIdx':bc,'threadIdx':tc,'blockDim':tuple(block),'gridDim':tuple(grid)}
         def allocate(t,vs):
             counter[0]+=1;key=('tmp',counter[0]);memory[key]=list(vs)
@@ -87,6 +88,9 @@ def capture_f32(parsed,context,registry):
             need(False,'unsupported private/global lvalue',node_kind=k,dtype=t)
         def load(p):
             if isp(p) and p[1]=='parameter':return parameters[p[2]]
+            if isp(p) and p[1]=='local' and p[4].endswith(' *'):
+                need(p[2] in memory and p[3]==0 and len(memory[p[2]])==1 and isp(memory[p[2]][0]),'uninitialized private pointer')
+                return memory[p[2]][0]
             need(isp(p) and lanes(p[4])>0,'unsupported storage read');_,space,key,off,t=p;w=lanes(t)
             if space=='global':
                 need(abi[key]['mode'] in {'input','inout'} and 0<=off and off+w<=math.prod(abi[key]['shape']),'global read effect or bounds',slot=key,address=off,lanes=w)
@@ -101,8 +105,12 @@ def capture_f32(parsed,context,registry):
             return vs[0] if w==1 else pack(vs)
         def store(p,v):
             need(isp(p),'store requires location');_,space,key,off,t=p
+            need(not dynamic_depth[0] or space=='local','data-dependent branches require private stores')
             if space=='parameter':
                 need(isp(v) and v[1]=='global' and v[4]=='float','parameter pointer assignment type');parameters[key]=v;return
+            if space=='local' and t.endswith(' *'):
+                need(isp(v) and v[4]==t[:-2] and key in memory and off==0 and len(memory[key])==1,'private pointer assignment type')
+                memory[key]=[v];return
             w=lanes(t);vs=unpack(v)
             need(w>0 and len(vs)==w,'store component arity',dtype=t,actual=len(vs))
             if space=='local':
@@ -154,7 +162,13 @@ def capture_f32(parsed,context,registry):
                     need(ty(cs[0])==t and x.get('ctorType',{}).get('qualType')==f'void (const {t} &) noexcept','unsupported packed copy constructor');return value(cs[0])
                 need(t in {'float2','float4','ulonglong4'} and not cs and x.get('ctorType',{}).get('qualType')=='void () noexcept','unsupported packed constructor',dtype=t,signature=x.get('ctorType'));return pack([None]*lanes(t))
             if k=='BinaryOperator':
-                op=x.get('opcode');need(len(cs)==2,'binary arity');a=value(cs[0]);b=value(cs[1])
+                op=x.get('opcode');need(len(cs)==2,'binary arity');a=value(cs[0])
+                if op in {'&&','||'}:
+                    need(t=='bool' and all(ty(z)=='bool' for z in cs) and type(a) is bool,'logical control requires concrete boolean operands')
+                    if op=='&&' and not a:return False
+                    if op=='||' and a:return True
+                    b=value(cs[1]);need(type(b) is bool,'logical control requires concrete boolean RHS');return b
+                b=value(cs[1])
                 if isp(a):
                     need(op in {'+','-'} and type(b) is int and lanes(a[4])>0 and t.endswith(' *'),'unsupported pointer arithmetic');return ptr(a[1],a[2],a[3]+(b if op=='+' else -b)*lanes(a[4]),a[4])
                 if type(a) in {int,bool} and type(b) in {int,bool}:
@@ -162,15 +176,59 @@ def capture_f32(parsed,context,registry):
                     if op=='/':
                         need(a>=0 and b>0,'undefined integer division');return checked(a//b,t)
                     need(op in INDEX_OPERATORS,'unsupported integer operation',opcode=op);need(op not in {'/','%'} or a>=0 and b>0,'undefined integer division');need(op not in {'<<','>>'} or a>=0 and 0<=b<(64 if ty(cs[0])=='unsigned long' else 32),'undefined integer shift');return checked(INDEX_OPERATORS[op](a,b),t)
+                if t=='bool' and op in INDEX_COMPARE and all(ty(z)=='float' for z in cs) and isv(a) and isv(b):
+                    return node('compare',op,a[1],b[1])
                 need(t=='float' and all(ty(z)=='float' for z in cs) and isv(a) and isv(b) and op in {'+','-','*','/'},'unsupported f32 arithmetic',opcode=op,operand_types=[ty(z) for z in cs]);return node('binary',op,a[1],b[1])
             if k=='CallExpr':
                 f,args=callee(x);d=callee_declaration(f);name=d['name'];sig=qual_type(d)
-                if name in {'max','fmaxf'}:
-                    need(sig in ({'float (const float, const float)'} if name=='max' else {'float (float, float)'}) and t=='float' and len(args)==2 and all(ty(a)=='float' for a in args) and d.get('id') not in parsed.get('device_functions',{}),'unsupported f32 maximum signature',signature=sig)
-                    vs=[value(a) for a in args];need(all(isv(a) for a in vs),'maximum operands must be f32')
+                key=d.get('id');functions=parsed.get('device_functions',{})
+                if key in functions:
+                    helper=functions[key]
+                    formals=[z for z in children(helper) if z.get('kind')=='ParmVarDecl']
+                    bodies=[z for z in children(helper) if z.get('kind')=='CompoundStmt']
+                    scalar={'int','unsigned int','unsigned long','float'}
+                    need(key not in call_stack and len(call_stack)<32 and t in scalar and len(bodies)==1 and len(args)==len(formals) and all(ty(p)==ty(a) and ty(p) in scalar for p,a in zip(formals,args)),'unsupported expression helper signature',declaration=key)
+                    stmts=children(bodies[0])
+                    need(len(stmts)==1 and stmts[0].get('kind')=='ReturnStmt' and len(children(stmts[0]))==1 and ty(children(stmts[0])[0])==t,'expression helper requires a single typed return',declaration=key)
+                    # Bind by declaration identity, not spelling. The supported
+                    # expression evaluator has no assignment/call effects here;
+                    # argument values are copied before entering the callee.
+                    vs=[value(a) for a in args];old_env=dict(env)
+                    slots=[];call_stack.append(key)
+                    try:
+                        env.clear()
+                        for p,v in zip(formals,vs):
+                            counter[0]+=1;slot=('expression_argument',counter[0]);slots.append(slot)
+                            env[p['id']]=ptr('local',slot,0,ty(p));memory[slot]=[v]
+                        return value(children(stmts[0])[0])
+                    finally:
+                        call_stack.pop();env.clear();env.update(old_env)
+                        for slot in slots:del memory[slot]
+                if name=='fmaf':
+                    need(sig=='float (float, float, float)' and t=='float' and len(args)==3 and all(ty(a)=='float' for a in args) and d.get('id') not in parsed.get('device_functions',{}),'unsupported f32 fused multiply-add signature',signature=sig)
+                    vs=[value(a) for a in args];need(all(isv(a) for a in vs),'fma operands must be f32')
+                    return node('fma',*(a[1] for a in vs))
+                if name in {'min','fminf','max','fmaxf'}:
+                    need(sig in ({'float (const float, const float)'} if name in {'min','max'} else {'float (float, float)'}) and t=='float' and len(args)==2 and all(ty(a)=='float' for a in args) and d.get('id') not in parsed.get('device_functions',{}),'unsupported f32 extremum signature',signature=sig)
+                    vs=[value(a) for a in args];need(all(isv(a) for a in vs),'extremum operands must be f32')
+                    if name in {'min','fminf'}:
+                        # CUDA float min forwards to fminf. Sign reversal
+                        # preserves finite/subnormal values exactly and swaps
+                        # infinities; maximum_num retains its one-NaN rule.
+                        a=node('neg',vs[0][1]);b=node('neg',vs[1][1])
+                        m=node('math2','maximum_num',a[1],b[1])
+                        return node('neg',m[1])
                     return node('math2','maximum_num',vs[0][1],vs[1][1])
-                if name in {'rsqrtf','expf'}:
-                    need(sig=='float (float)' and t=='float' and len(args)==1 and ty(args[0])=='float','unsupported math signature',signature=sig);a=value(args[0]);need(isv(a),'math argument must be f32');return node('math',{'rsqrtf':'rsqrt','expf':'exp'}[name],a[1])
+                if name in {'rsqrtf','expf','cosf','sinf'}:
+                    need(sig=='float (float)' and t=='float' and len(args)==1 and ty(args[0])=='float','unsupported math signature',signature=sig);a=value(args[0]);need(isv(a),'math argument must be f32');return node('math',{'rsqrtf':'rsqrt','expf':'exp','cosf':'cos','sinf':'sin'}[name],a[1])
+                if name=='logf':
+                    need(sig=='float (float)' and t=='float' and len(args)==1 and ty(args[0])=='float' and d.get('id') not in parsed.get('device_functions',{}),'unsupported f32 logarithm signature',signature=sig)
+                    a=value(args[0]);need(isv(a),'logarithm argument must be f32')
+                    return node('math','log',a[1])
+                if name=='exp2f':
+                    need(sig=='float (float)' and t=='float' and len(args)==1 and ty(args[0])=='float' and d.get('id') not in parsed.get('device_functions',{}),'unsupported f32 exp2 signature',signature=sig)
+                    a=value(args[0]);need(isv(a),'exp2 argument must be f32')
+                    return node('math','exp2',a[1])
                 if name=='tanhf':
                     need(sig=='float (float)' and t=='float' and len(args)==1 and ty(args[0])=='float' and d.get('id') not in parsed.get('device_functions',{}),'unsupported f32 tanh signature',signature=sig)
                     a=value(args[0]);need(isv(a),'tanh argument must be f32')
@@ -193,13 +251,19 @@ def capture_f32(parsed,context,registry):
                 stmts=[z for z in cs if not (z.get('kind') or '').endswith('Attr')];need(len(stmts)==1,'unsupported statement attribute');statement(stmts[0]);return
             if k=='DeclStmt':
                 for d in cs:
-                    t=ty(d);w=lanes(t);need(d.get('kind')=='VarDecl' and not d.get('storageClass') and 0<w<=4096 and len(children(d))<=1,'unsupported automatic storage',dtype=t)
+                    t=ty(d);w=1 if t.endswith(' *') and lanes(t[:-2])>0 else lanes(t);need(d.get('kind')=='VarDecl' and not d.get('storageClass') and 0<w<=4096 and len(children(d))<=1,'unsupported automatic storage',dtype=t)
                     env[d['id']]=ptr('local',d['id'],0,t);memory[d['id']]=[None]*w
                     if children(d):store(env[d['id']],value(children(d)[0]))
                 return
+            if k=='ExprWithCleanups':
+                # CUDA builtin float vectors have trivial temporaries: only
+                # unwrap a standalone packed assignment, not arbitrary C++
+                # cleanup-bearing expressions with potentially visible effects.
+                need(len(cs)==1 and cs[0].get('kind')=='CXXOperatorCallExpr' and ty(x)==ty(cs[0]) and ty(x) in {'float2','float4'},'unsupported statement cleanup',node_kind=k)
+                statement(cs[0]);return
             if k=='CXXOperatorCallExpr':
                 f,args=callee(x);d=callee_declaration(f)
-                need(ty(x) in {'float2','float4'} and d['name']=='operator=' and qual_type(d)==f'{ty(x)} &(const {ty(x)} &) noexcept' and len(args)==2 and all(ty(a)==ty(x) for a in args),'unsupported packed assignment')
+                need(ty(x) in {'float2','float4'} and d['name']=='operator=' and qual_type(d) in {f'{ty(x)} &(const {ty(x)} &) noexcept',f'{ty(x)} &({ty(x)} &&) noexcept'} and len(args)==2 and all(ty(a)==ty(x) for a in args),'unsupported packed assignment')
                 store(location(args[0]),value(args[1]));return
             if k=='ReturnStmt':
                 need(not cs,'non-void kernel return');raise ThreadReturn()
@@ -229,12 +293,60 @@ def capture_f32(parsed,context,registry):
                     count+=1;need(count<=4096,'finite while iteration bound');statement(cs[1])
                 return
             if k=='IfStmt':
-                need(len(cs) in {2,3},'if control layout');cond=integer(cs[0])
-                if cond:statement(cs[1])
-                elif len(cs)==3:statement(cs[2])
+                need(len(cs) in {2,3},'if control layout');cond=value(cs[0])
+                if type(cond) in {int,bool}:
+                    if cond:statement(cs[1])
+                    elif len(cs)==3:statement(cs[2])
+                    return
+                need(ty(cs[0])=='bool' and isv(cond) and nodes[cond[1]][0]=='compare','unsupported dynamic branch predicate')
+                # Explore both paths only for private effects. Every speculative
+                # read still passes full allocation and ownership checks; no
+                # source guard is used to justify an otherwise invalid address.
+                base_env=dict(env);base_mem={key:list(vs) for key,vs in memory.items()}
+                paths=[]
+                dynamic_depth[0]+=1
+                try:
+                    for branch in (cs[1],cs[2] if len(cs)==3 else None):
+                        env.clear();env.update(base_env)
+                        memory.clear();memory.update({key:list(vs) for key,vs in base_mem.items()})
+                        if branch is not None:
+                            try:statement(branch)
+                            except ThreadReturn:need(False,'data-dependent return requires guarded effects')
+                        need(env==base_env and memory.keys()==base_mem.keys(),'dynamic branch changes private storage layout')
+                        paths.append({key:list(vs) for key,vs in memory.items()})
+                finally:
+                    dynamic_depth[0]-=1
+                def join(a,b):
+                    if a==b:return a
+                    if isv(a) and isv(b):
+                        need(nodes[a[1]][0]!='compare' and nodes[b[1]][0]!='compare','predicate storage merge unsupported')
+                        return node('select',cond[1],a[1],b[1])
+                    if isinstance(a,tuple) and isinstance(b,tuple) and a[0]==b[0]=='pack':
+                        need(len(a[1])==len(b[1]),'branch pack arity');return pack([join(x,y) for x,y in zip(a[1],b[1])])
+                    need(False,'dynamic branch requires initialized f32 values or identical control values')
+                memory.clear();memory.update({key:[join(a,b) for a,b in zip(paths[0][key],paths[1][key])] for key in base_mem})
                 return
             if k=='CallExpr':
-                f,args=callee(x);d=callee_declaration(f)
+                f,args=callee(x);d=callee_declaration(f);key=d.get('id')
+                functions=parsed.get('device_functions',{})
+                if key in functions:
+                    fn=functions[key];ps2=[z for z in children(fn) if z.get('kind')=='ParmVarDecl'];bs=[z for z in children(fn) if z.get('kind')=='CompoundStmt']
+                    need(key not in call_stack and len(call_stack)<32 and ty(x)=='void' and len(bs)==1 and len(args)==len(ps2) and all(ty(p)==ty(a) and ty(p) in {'float *','int','unsigned int','unsigned long','float'} for p,a in zip(ps2,args)),'unsupported void helper signature',declaration=key)
+                    need(not any(z.get('storageClass') or z.get('kind') in {'CUDADeviceAttr','CUDASharedAttr'} for z in walk(bs[0])),'helper requires private automatic storage')
+                    vs=[value(a) for a in args];old_env=dict(env);old_mem=dict(memory)
+                    env.clear();call_stack.append(key)
+                    try:
+                        for p,v in zip(ps2,vs):
+                            t=ty(p);counter[0]+=1;slot=('argument',counter[0]);env[p['id']]=ptr('local',slot,0,t);memory[slot]=[v]
+                        try:statement(bs[0])
+                        except ThreadReturn:pass
+                    finally:
+                        call_stack.pop();env.clear();env.update(old_env)
+                        # Keep writes through caller private pointers, but remove
+                        # callee-owned declarations and argument cells.
+                        for slot in list(memory):
+                            if slot not in old_mem:del memory[slot]
+                    return
                 need(d['name']=='store_global_256' and qual_type(d)=='void (void *, const ulonglong4 &)' and source_spelling(f)==b'tl::store_global_256' and len(args)==2 and ty(args[0])=='void *' and ty(args[1])=='ulonglong4','unsupported global effect',signature=qual_type(d))
                 p=value(args[0]);v=value(args[1]);need(isp(p) and p[1]=='global' and p[4]=='void' and p[3]%8==0,'unaligned packed store');store(ptr(p[1],p[2],p[3],'ulonglong4'),v);return
             need(False,'unsupported finite f32 statement',node_kind=k)
@@ -276,15 +388,30 @@ def capture_f32(parsed,context,registry):
             result=('read',slot,origin,tuple(strides),tuple(divisors))
         elif op=='literal':
             need(all(z==ns[0] for z in ns),'nonuniform literal');result=ns[0]
-        elif op=='binary':
+        elif op in {'binary','compare'}:
             need(all(z[1]==ns[0][1] for z in ns),'nonuniform binary operation');result=(op,ns[0][1],merge([z[2] for z in ns]),merge([z[3] for z in ns]))
         elif op=='math2':
             need(all(z[1]==ns[0][1] for z in ns),'nonuniform binary math operation');result=(op,ns[0][1],merge([z[2] for z in ns]),merge([z[3] for z in ns]))
+        elif op in {'select','fma'}:result=(op,merge([z[1] for z in ns]),merge([z[2] for z in ns]),merge([z[3] for z in ns]))
         elif op=='neg':result=(op,merge([z[1] for z in ns]))
         else:
             need(op=='math' and all(z[1]==ns[0][1] for z in ns),'nonuniform math operation');result=(op,ns[0][1],merge([z[2] for z in ns]))
         index=len(merged);merged.append(result);cache[vs]=index;return index
-    root=merge([writes[i] for i in range(n)])
+    try:
+        root=merge([writes[i] for i in range(n)])
+    except LiftError as error:
+        if error.kind!='capability_missing' or len(shape)<2 or abi[out]['mode']=='inout':raise
+        # Partition a rectangular member domain into innermost-axis fibers.
+        # This changes no source arithmetic: each fiber independently zips
+        # its complete scalar DAG and proves every read mapping at every cell.
+        original_shape=shape;merged.clear();cache.clear();roots=[]
+        width=shape[-1];shape=(1,)*(len(shape)-1)+(width,)
+        try:
+            for start in range(0,n,width):
+                cache.clear()
+                roots.append(merge([writes[i] for i in range(start,start+width)]))
+        finally:shape=original_shape
+        root=len(merged);merged.append(('fiber_select',tuple(roots)))
     return {'parameters':abi,'shape':shape,'store':out,'expression':{'op':'finite_f32','nodes':merged,'root':root}}
 
 def capture(parsed,context,registry):
@@ -310,8 +437,14 @@ def emit(program,context,registry):
     for i,v in enumerate(e['nodes']):
         if v[0]=='read':
             _,s,origin,strides,divisors=v;dims=abi[s]['shape'];flat=' + '.join([str(origin)]+[f'{stride} * ({coord} // {divisor})' for stride,coord,divisor in zip(strides,coords,divisors) if stride]);subs=[f'(({flat}) // {math.prod(dims[j+1:])}) % {dim}' for j,dim in enumerate(dims)];text=f"arg{s}[{', '.join(subs)}]"
+        elif v[0]=='fiber_select':
+            from ._dsl_emit import select_ranges
+            prefix=' + '.join(f'{coord} * {math.prod(shape[j+1:-1])}' for j,coord in enumerate(coords[:-1]))
+            text=select_ranges(f'({prefix})',[(j+1,f'v{r}') for j,r in enumerate(v[1])])
         elif v[0]=='literal':text=f'I.f32({v[1]!r})'
-        elif v[0]=='binary':text=f'(v{v[2]} {v[1]} v{v[3]})'
+        elif v[0] in {'binary','compare'}:text=f'(v{v[2]} {v[1]} v{v[3]})'
+        elif v[0]=='select':text=f'(v{v[2]} if v{v[1]} else v{v[3]})'
+        elif v[0]=='fma':text=f'I.fma(v{v[1]}, v{v[2]}, v{v[3]})'
         elif v[0]=='math2':text=f'I.{v[1]}(v{v[2]}, v{v[3]})'
         elif v[0]=='neg':text=f'(-v{v[1]})'
         else:text=f'I.{v[1]}(v{v[2]})'

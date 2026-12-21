@@ -27,8 +27,8 @@ class Registry:
         self._active = None
         self._stage = None
 
-    def run_component(self, function, *args):
-        """Observe an existing dispatch decision without choosing a fallback."""
+    def run_component(self, function, *args, optional=False):
+        """Trace the call and allow a structural miss only for optional alternatives."""
         code = getattr(function, "__code__", None)
         component = (Path(code.co_filename).name if code is not None
                      else self.locations.get(f"{id(self.stages)}:{self._stage}"))
@@ -49,11 +49,22 @@ class Registry:
             entry.update(outcome="failed", reason=str(exc)[:240])
             if isinstance(exc, LiftError) and isinstance(exc.kind, str):
                 entry["kind"] = exc.kind
+                if optional and exc.kind == "capability_missing":
+                    entry["outcome"] = "not_applicable"
+                    return None
             raise
         finally:
             self._active = parent
         entry["outcome"] = "not_applicable" if result is None else "returned"
         return result
+
+    def first_applicable(self, alternatives):
+        """Try ordered alternatives over an input they treat as read-only."""
+        for function, args in alternatives:
+            result = self.run_component(function, *args, optional=True)
+            if result is not None:
+                return result
+        return None
 
     def note_route(self, reason):
         if self._active is not None:

@@ -11,8 +11,8 @@ from .cases import STORAGE_DTYPES
 from .cuda import CudaProgram
 from .dsl import DslProgram
 from .errors import require
-from .numerics import compare
-from .reference import INTEGER_DTYPES
+from .numerics import compare, validation_verdict
+from .reference import FLOAT_DTYPES
 from .verification import validation_cases
 
 
@@ -28,7 +28,7 @@ def prepare(contract, values, expected, device='cuda'):
         dtype = parameter['dtype']
         if parameter['mode'] == 'output':
             reference = expected[i].value
-            initial = (np.bitwise_not(reference) if dtype in INTEGER_DTYPES else
+            initial = (np.bitwise_not(reference) if dtype not in FLOAT_DTYPES else
                        np.where(np.isnan(reference), 0, np.nan).astype(reference.dtype))
         else:
             initial = values[i]
@@ -47,13 +47,14 @@ def prepare(contract, values, expected, device='cuda'):
     return arguments, guards
 
 
-def check_guards(guards, *, generated=False):
+def check_guards(guards, condition, *, generated=False):
     kind = 'generated_program_invalid' if generated else 'source_contract_invalid'
     side = 'generated DSL' if generated else 'original CUDA'
     for slot, raw in enumerate(guards):
         require(bool((raw[:GUARD_BYTES] == GUARD_PATTERN).all()
                      & (raw[-GUARD_BYTES:] == GUARD_PATTERN).all()),
-                f'{side} wrote beyond a declared ABI view', kind, stage='validation.compare', slot=slot)
+                f'{side} wrote beyond a declared ABI view', kind, stage='validation.compare',
+                diagnostic_code='buffer_guard_modified', validation_condition=condition, slot=slot)
 
 
 def read_buffer(value, dtype):
@@ -72,20 +73,23 @@ def prepare_workspace(work):
     return work
 
 
-def compare_argument(contract, parameter, actual, values, expected, *, generated=False):
+def compare_argument(contract, parameter, actual, values, expected, condition, *, generated=False):
     slot = parameter['position']
     invalid = 'generated_program_invalid' if generated else 'source_contract_invalid'
     side = 'generated DSL' if generated else 'original CUDA'
     if parameter['mode'] == 'input':
         require(actual.tobytes() == values[slot].tobytes(),
-                f'{side} modified a declared input-only view', invalid, slot=slot)
+                f'{side} modified a declared input-only view', invalid, slot=slot,
+                stage='validation.compare', diagnostic_code='readonly_view_modified', validation_condition=condition)
         return None
     preserve = expected[slot].preserve
     if preserve is not None:
         require(actual[preserve].tobytes() == values[slot][preserve].tobytes(),
-                f'{side} modified a protected InOut position', invalid, slot=slot)
+                f'{side} modified a protected InOut position', invalid, slot=slot,
+                stage='validation.compare', diagnostic_code='protected_inout_modified', validation_condition=condition)
     policy = contract['validation']['reference']['outputs'][str(slot)]
-    return compare(actual, expected[slot], policy)
+    return {**compare(actual, expected[slot], policy), 'dtype': parameter['dtype'],
+            'protected_positions': int(np.count_nonzero(preserve)) if preserve is not None else 0}
 
 
 def check_original(contract, nvcc, work):
@@ -94,19 +98,11 @@ def check_original(contract, nvcc, work):
     try:
         for condition, values, expected in validation_cases(contract):
             original, original_guards = prepare(contract, values, expected)
-            try:
-                cuda.run(original)
-            except LiftError as exc:
-                exc.details.setdefault('stage', 'cuda.execute')
-                exc.details.setdefault('condition', condition)
-                raise
-            except RuntimeError as exc:
-                raise LiftError('environment_failure', 'original CUDA failed during execution',
-                                stage='cuda.execute', condition=condition, diagnostic=str(exc)[:1200]) from exc
-            check_guards(original_guards)
+            run_condition(cuda, original, condition, stage='cuda.execute')
+            check_guards(original_guards, condition)
             for parameter, buffer in zip(contract['parameters'], original):
                 outcome = compare_argument(contract, parameter, read_buffer(buffer, parameter['dtype']),
-                                           values, expected)
+                                           values, expected, condition)
                 if outcome is not None and not outcome['passed']:
                     raise LiftError('source_result_mismatch', 'CUDA exceeded the independent reference accuracy contract',
                                     stage='validation.compare', condition=condition,
@@ -148,16 +144,16 @@ def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
                 digest.update(value.tobytes())
             original, original_guards = prepare(contract, values, expected)
             converted, converted_guards = prepare(contract, values, expected, device=dsl_backend)
-            cuda.run(original)
-            check_guards(original_guards)
-            dsl.run(converted)
-            check_guards(converted_guards, generated=True)
+            run_condition(cuda, original, condition, stage='cuda.execute')
+            check_guards(original_guards, condition)
+            run_condition(dsl, converted, condition, stage='intentdsl.execute')
+            check_guards(converted_guards, condition, generated=True)
             outputs = []
             for i, p in enumerate(contract['parameters']):
                 left = read_buffer(original[i], p['dtype'])
                 right = read_buffer(converted[i], p['dtype'])
-                cuda_error = compare_argument(contract, p, left, values, expected)
-                dsl_error = compare_argument(contract, p, right, values, expected, generated=True)
+                cuda_error = compare_argument(contract, p, left, values, expected, condition)
+                dsl_error = compare_argument(contract, p, right, values, expected, condition, generated=True)
                 if cuda_error is not None:
                     np.savez(work / f'{condition}_output_{i}.npz', cuda=left, dsl=right,
                              reference=expected[i].value)
@@ -165,12 +161,18 @@ def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
                                     'cuda': cuda_error, 'dsl': dsl_error})
             records.append({'condition': condition, 'input_sha256': digest.hexdigest(),
                             'passed': all(o['passed'] for o in outputs), 'outputs': outputs})
-    finally:
-        dsl.close()
+    except BaseException:
+        with suppress(LiftError):
+            dsl.close()
         if cuda is not None:
-            cuda.close()
-    cuda_passed = all(output['cuda']['passed'] for c in records for output in c['outputs'])
-    dsl_passed = all(output['dsl']['passed'] for c in records for output in c['outputs'])
+            with suppress(LiftError):
+                cuda.close()
+        raise
+    else:
+        dsl.close()
+        cuda.close()
+    verdict = validation_verdict(records)
+    cuda_passed, dsl_passed = verdict['cuda_passed'], verdict['dsl_passed']
     kind = 'pass'
     if not cuda_passed:
         kind = 'source_result_mismatch'
@@ -178,12 +180,24 @@ def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
         kind = 'result_mismatch'
     result = {'ok': cuda_passed and dsl_passed, 'kind': kind,
               'source_sha256': contract['source_sha256'], 'dsl_sha256': source_digest,
-              'comparison': contract['validation'], 'conditions': records,
+              'comparison': contract['validation'], 'conditions': records, 'numeric_verdict': verdict,
               'dsl_backend': dsl_backend,
               'device': torch.cuda.get_device_name(), 'cuda_arch': cuda.arch, 'evidence': str(work)}
     if kind != 'pass':
         side = 'CUDA' if kind == 'source_result_mismatch' else 'generated DSL'
         result.update(LiftError(kind, f'{side} exceeded the independent reference accuracy contract',
-                                stage='validation.compare').record())
+                                stage='validation.compare', numeric_verdict=verdict).record())
     (work / 'report.json').write_text(json.dumps(result, indent=2))
     return result
+
+
+def run_condition(program, arguments, condition, *, stage):
+    try:
+        program.run(arguments)
+    except LiftError as exc:
+        exc.details.setdefault('stage', stage)
+        exc.details.setdefault('condition', condition)
+        raise
+    except RuntimeError as exc:
+        raise LiftError('environment_failure', 'Kernel execution failed', stage=stage,
+                        condition=condition, diagnostic=str(exc)[:1200]) from exc

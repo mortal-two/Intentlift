@@ -25,7 +25,7 @@
 ## 修改与复验
 
 1. 从失败检查定位缺失能力。先读 `details.checks` 的扩展文件、函数及行号，再用 `details.compiler_route` 核对哪些组件退让、返回或报错。若错误引用 Clang 声明，用 `details.source_declarations` 核对同次解析中的名字、类型、位置及直接子节点。用 `details.input_structure` 补查参数、控制流和调用。
-2. 先核对参数个数、方向、类型和适用结构，再读取固定 ABI 槽位、循环子节点位置或执行转换专用的 AST 预处理。转换不适用时返回未匹配，原样交给已有阶段。包装的等价性在实际使用位置核对。
+2. 先核对参数个数、方向、类型和适用结构，再读取 ABI 槽位、循环子节点位置或预处理 AST。对前置的可选转换，参数匹配后仍须证明完整计算和副作用，包括未被结果引用的初始化语句。若只是该组件支持的表达式、地址或控制流范围不足，返回未匹配，由已有组件继续尝试。保留具体原因，编译器整体仍无法转换时再报告能力缺失。
 3. 按 Clang AST 的声明绑定和完整算式，核对类型、操作、索引、控制流、地址效果和 launch，确定转换的适用条件。只补可组合的通用能力。可以把 CUDA 专有实现形式改写成已有 DSL 组合，但不得改变可观察语义，也不得按 Kernel 名称、路径、用例 ID、源码摘要、测试值或整段算子形态选择专用生成模板。已有组件无法覆盖组合时，可拆分循环域、地址映射和带类型表达式，通过同一份成员表示连接已有发射和回退机制。
 4. 用 `propose_changes` 按组提交文件。`content` 为完整文本时新增或替换文件，为 `null` 时删除现有扩展文件，并在同组更新需要调整的引用。用 `edit_extensions` 替换唯一匹配的文本，`new_text` 可为空以删除该段。路径相对于扩展目录。`functional_basis` 说明改动前后的能力及语义。`preservation_analysis` 说明正常管线的接入点、源行为如何对应到 DSL、改写成立的条件、全域读写检查和无法证明时的回退。读写证明按 `knowledge/operators.md` 执行。
 5. 两种修改工具在实际变更后均自动重新编译当前 CUDA 并执行内置检验。宿主只复验当前 Kernel。也可用 `compile` 单独编译，或用 `validate` 重新编译并复验。
@@ -62,7 +62,7 @@
 
 - 沿用 `pipeline.json` 的正常连接。`cuda_ast` 保存选定函数定义，`pointwise` 保存参数、成员范围、目标和表达式，`intentdsl_source` 保存合法作者语言源码。
 - 新表示通过 `registry.representation(name, verifier)` 注册，新阶段通过 `registry.stage(name, consumes, produces, run)` 注册，二元运算可通过 `registry.binary_operator(cuda, intent, spelling)` 注册。转换核对类型和适用范围。
-- 已有分派入口可用 `registry.run_component(function, *args)` 记录实际调用。`return registry.decline(reason)` 保留未匹配的 `None` 返回值，`registry.note_route(reason)` 记录已有分支的转交原因。
+- 用 `registry.first_applicable([(capture, args), ...])` 按顺序尝试可选转换，共用只读输入。`None` 或 `capability_missing` 表示该组件退让，原因保留在 `compiler_route`。单个可选调用使用 `registry.run_component(function, *args, optional=True)`。必经阶段和发射器使用默认的严格调用。`return registry.decline(reason)` 返回 `None` 并说明原因。
 - 公开组件提供 `register(registry)`，仅供相对导入的辅助文件使用 `_` 开头的文件名。
 - 使用原始 ABI 的 `I.In`、`I.Out`、`I.InOut`。禁用 fast math 并保留 IEEE 次正规数。
 - 用 `extensions/_dsl_emit.py` 的 `parallel_headers(view, coordinates)` 生成并行域，边界来自输出视图的 `.dim(axis)`。各输出在自己的域写回，支持逐行统计量与内层逐元素输出。标量执行器支持 `grouped=True` 的元组坐标。具体语法见 `knowledge/operators.md`。
@@ -79,6 +79,7 @@
 | `compiler_route` | 实际观察到的阶段和组件调用。`not_applicable` 表示当前组件返回未匹配，`reason` 记录已有适用条件的结果。`returned` 表示函数返回了结果，包含中间预处理与最终转换。失败诊断将路线放入 `details`。 |
 | `node_kind`、`cast_kind` | 分别保存 Clang 节点类型和转换类型，同时给出相关直接操作数类型。 |
 | `last_failure` | 停止反馈中的最后一次编译或验证诊断，字段结构同上。 |
+| `details.numeric_verdict` | 数值失败的摘要，含 CUDA 和 DSL 各自是否达标、已通过的条件数、超差输出总数和前四项的定位。每项给出条件、ABI 槽位、类型、使用的判据、适用的容差与误差指标。CUDA 已达标而 DSL 超差时，按该条件核对生成代码的类型、显式舍入和运算依赖。 |
 
 原始 CUDA 和生成 DSL 分别与同一份独立高精度参考比较。浮点按合同容差，整数及索引精确比较，NaN 位置与无穷符号符合参考，正负零按数值相等。全部固定条件实际通过后方可接受。单个用例通过仍需源码结构证明转换适用范围。
 
@@ -88,5 +89,5 @@
 | 怀疑权限边界 | 先核对当前声明、源码和依赖头文件。可在扩展内建模的操作、数据流和地址证明属于能力缺失。下一步确需修改受保护范围时调用 `stop(kind="boundary_required", ...)`。 |
 | 代码与失败实质相同，且没有有依据的新下一步 | 调用 `stop(kind="no_progress", ...)`。迭代无固定次数上限，修改和验证顺序执行。 |
 | 收到 `review_agent_stop` | 核对所述下一步。能在本会话验证时提交改动，再读取新诊断。无法验证时说明缺失的具体证据并再次报告停止。 |
-| 原始 CUDA 超差、参考缺失、工具链、设备、执行器或 API 故障 | 由宿主停止。执行器子集缺失使用 `bench_unsupported`。 |
+| 原始 CUDA 超差、参考缺失、工具链、设备、执行器或 API 故障 | 由宿主停止。执行器子集缺失使用 `bench_unsupported`。`buffer_guard_modified`、`readonly_view_modified`、`protected_inout_modified` 指向缓冲区和具体条件，生成 DSL 违反这些约束时检查写址及效果。 |
 | 明确 DSL 表达障碍 | 先尝试已有 DSL 操作组合。只有语义确实无法表达时，列出必须保留的源行为、核对过的 DSL 组合及缺少的表达能力，然后调用 `stop(kind="dsl_expression_obstacle", ...)`。正式 DSL 已能表达时，按实际诊断定位 Lift 映射、独立执行器或目标出口。 |

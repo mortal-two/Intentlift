@@ -30,6 +30,9 @@ class Proof(Interpreter):
 
 
 def capture(parsed, context, registry):
+    from . import _launch_copy
+    result = registry.run_component(_launch_copy.capture, parsed, context, registry, optional=True)
+    if result is not None: return result
     c = parsed['contract']; abi = c['parameters']; fn = parsed['function']
     ps = [p for p in children(fn) if p.get('kind') == 'ParmVarDecl']
     if len(abi) != 1 or len(ps) != 1: return None

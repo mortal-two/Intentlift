@@ -198,7 +198,10 @@ class AgentHost:
             self.accepted = {**result, 'compiler_sha256': published,
                              'dsl_path': dsl_path,
                              'accepted_components': sorted({f for change in self.changes for f in change['files']})}
-        return {**result, 'attempt': self.attempt}
+        feedback = {'ok': result['ok'], 'attempt': self.attempt, **failure_diagnostic(result)}
+        if result['ok']:
+            feedback['numeric_verdict'] = result['numeric_verdict']
+        return feedback
 
     def check_protected(self):
         for path, digest in self.protected.items():
@@ -394,7 +397,8 @@ class AgentHost:
     def context(self):
         page = self.read_cuda_source(1, 1)
         continuation = {'cuda_source_next': page['next']} if page['next'] is not None else {}
-        return {'rules_path': 'knowledge/compiler.md', 'failure': self.failure, 'request': self.request,
+        return {'rules_path': 'knowledge/compiler.md', 'failure': failure_diagnostic(self.failure),
+                'request': self.request,
                 'cuda_source': page['content'], **continuation,
                 'needs_repair': self.needs_repair, 'observations': self.observations}
 

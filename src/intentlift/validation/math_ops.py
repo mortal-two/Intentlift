@@ -10,14 +10,14 @@ class MathOperation:
     arity: int = 1
     flags: frozenset[str] = frozenset()
     cutile: str | None = None
-    scalar_operand_type: str | None = None
+    result_type: str = 'f32'
 
 
 APPROXIMATE = frozenset({'approximate'})
 APPROXIMATE_WITH_FTZ = APPROXIMATE | {'flush_to_zero'}
 
-# Keep these language signatures aligned with lift-bench. Each package ships
-# its own bindings. Only map native functions with the corresponding semantics.
+# IntentDSL's scalar math signatures here take f32. Classification returns a
+# Boolean and explicit FMA remains fused even with implicit contraction off.
 MATH_OPERATIONS = {
     'abs': MathOperation('fabsf'),
     'asin': MathOperation('asinf'),
@@ -27,12 +27,16 @@ MATH_OPERATIONS = {
     'exp': MathOperation('expf', flags=APPROXIMATE_WITH_FTZ),
     'exp2': MathOperation('exp2f', flags=APPROXIMATE_WITH_FTZ),
     'fdiv': MathOperation('__fdiv_rn', arity=2, flags=APPROXIMATE_WITH_FTZ),
+    'fma': MathOperation('fmaf', arity=3),
     'floor': MathOperation('floorf'),
+    'isfinite': MathOperation('isfinite', result_type='bool'),
+    'isnan': MathOperation('isnan', result_type='bool'),
     'lgamma': MathOperation('lgammaf'),
     'log': MathOperation('logf', flags=APPROXIMATE_WITH_FTZ),
     'log1p': MathOperation('log1pf'),
     'log2': MathOperation('log2f', cutile='log2'),
-    'maximum_num': MathOperation('fmaxf', arity=2, scalar_operand_type='f32'),
+    'maximum_num': MathOperation('fmaxf', arity=2),
+    'pow': MathOperation('powf', arity=2),
     'rsqrt': MathOperation('rsqrtf'),
     'sin': MathOperation('sinf', cutile='sin'),
     'sqrt': MathOperation('sqrtf', flags=APPROXIMATE_WITH_FTZ),

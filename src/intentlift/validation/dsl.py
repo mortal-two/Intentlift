@@ -148,6 +148,7 @@ def ordered_accumulator(body, namespace, views, coordinates, widths, output_shap
 
 
 def lower(source, contract, scalar=False, cpu=False):
+    from .indexed_atomics import IndexedAtomics, atomic_name
     from .ordered import OrderedKernel
 
     try:
@@ -174,7 +175,8 @@ def lower(source, contract, scalar=False, cpu=False):
                 and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) == 2,
                 'unsupported DSL type annotation', 'bench_unsupported')
         dtype, shape = ann.slice.elts
-        require(attr(dtype, namespace, parameter['dtype']),
+        dtype_name = 'bool_' if parameter['dtype'] == 'bool' else parameter['dtype']
+        require(attr(dtype, namespace, dtype_name),
                 'DSL dtype differs from fixed CUDA contract', 'generated_program_invalid')
         require(ann.value.attr == directions[parameter['mode']], 'DSL effect direction mismatch', 'generated_program_invalid')
         try:
@@ -186,9 +188,13 @@ def lower(source, contract, scalar=False, cpu=False):
         names[arg.arg] = i
         modes[arg.arg] = parameter['mode']
         shapes.append(dims)
+    if any(atomic_name(node, namespace) for node in ast.walk(fn)):
+        require(scalar or cpu, 'indexed atomics use the native executor', 'bench_unsupported')
+        views = {name: contract['parameters'][i] for name, i in names.items()}
+        return IndexedAtomics(fn, namespace, views, cpu).lower()
     if scalar or cpu:
         views = {name: contract['parameters'][i] for name, i in names.items()}
-        return OrderedKernel(namespace, fn, views).lower(cpu=cpu)
+        return OrderedKernel(namespace, fn, views, cpu=cpu).lower()
     outputs = [i for i, p in enumerate(contract['parameters']) if p['mode'] != 'input']
     require(len(outputs) == 1, 'executor requires one observable view', 'bench_unsupported')
     destination = outputs[0]
@@ -285,7 +291,7 @@ def lower(source, contract, scalar=False, cpu=False):
             require(isinstance(value, ast.Call) and attr(value.func, namespace, 'cast')
                     and len(value.args) == 2 and not value.keywords and attr(value.args[1], namespace, 'i32')
                     and isinstance(value.args[0], ast.Subscript),
-                    'i32 output requires I.cast of a direct f32 member', 'generated_program_invalid')
+                    'tile lowering requires I.cast of a direct f32 member', 'bench_unsupported')
             operand = expression(value.args[0])
             # cuTile lowers f32 -> i32 to a conversion rounded toward zero.
             compute = f'    value = ct.astype({operand}, ct.int32)\n'

@@ -222,7 +222,13 @@ class Interpreter:
                  and ty(cs[0]) == ty(cs[1]) and self.g.dtype(a) == self.g.dtype(b) == ty(cs[0])
                  and ty(cs[0]) in {'float', 'int'} and t == ('bool' if op in INDEX_COMPARE else ty(cs[0])),
                  'unsupported SIMT typed arithmetic', opcode=op, operand_types=[ty(z) for z in cs])
-            need(t != 'int', 'runtime SIMT integer arithmetic needs overflow proof')
+            # Keep runtime signed arithmetic at its source width, without
+            # reassociation or widening. On every C++-defined input this is
+            # exact; the native i32 operation also preserves the CUDA low-bit
+            # result. No integer result is used as a symbolic address/control
+            # value (integer() still rejects SSA references).
+            need(t != 'int' or op in {'+', '-', '*'},
+                 'unsupported runtime SIMT integer arithmetic', opcode=op)
             return self.g.node('binary', t, op, (self.g.ref(a), self.g.ref(b)))
         if k == 'CallExpr':
             f, args = callee(x); d = callee_declaration(f); name = d['name']; sig = qual_type(d)
@@ -420,9 +426,29 @@ def capture_pointwise(parsed):
     it.statement(body, list(range(n)))
     need(sorted(off for slot,off in it.writes if slot == outs[0]) == list(range(n)),
          'SIMT pointwise output coverage is not exact', slot=outs[0])
+    # Normalize dependencies for every output owner, not just the first lane.
+    # Only a read at that owner's address may become arg[i]. Other input
+    # addresses remain fixed, and cross-owner inout reads are not race-free.
+    graph = Graph(); memo = {}
+    def normalize(ref, owner):
+        key = (ref.id, owner)
+        if key in memo: return memo[key]
+        op, t, meta, args = it.g.nodes[ref.id]
+        if op == 'read':
+            slot, off = meta
+            need(abi[slot]['mode'] != 'inout' or off == owner,
+                 'SIMT pointwise cross-owner inout dependency', slot=slot, address=off, owner=owner)
+            if off == owner:
+                op, meta = 'point_read', slot
+            else:
+                op = 'fixed_point_read'
+        result = graph.node(op, t, meta, tuple(normalize(a, owner) for a in args))
+        memo[key] = result
+        return result
+    values = tuple(normalize(it.writes[outs[0], i], i) for i in range(n))
     return {'parameters': abi, 'shape': (n,), 'store': outs[0],
-            'expression': {'op': 'simt_pointwise_ssa', 'nodes': it.g.nodes,
-                           'stores': {outs[0]: tuple(it.writes[outs[0],i] for i in range(n))}}}
+            'expression': {'op': 'simt_pointwise_ssa', 'nodes': graph.nodes,
+                           'stores': {outs[0]: values}}}
 
 
 def capture(parsed, context, registry):
@@ -448,11 +474,14 @@ def emit(program, context, registry):
         for i,(op,t,meta,args) in enumerate(nodes):
             if i not in live: continue
             ns = [nm(a) for a in args]
-            if op == 'const': text = 'I.i32(%r)' % meta
+            if op == 'const':
+                need(t in {'int', 'bool'}, 'unsupported pointwise constant dtype', dtype=t)
+                text = ('True' if meta else 'False') if t == 'bool' else 'I.i32(%r)' % meta
             elif op == 'binary': text = '(%s %s %s)' % (ns[0], meta, ns[1])
             elif op == 'neg': text = '(-%s)' % ns[0]
             elif op == 'select': text = '(%s if %s else %s)' % (ns[1], ns[0], ns[2])
-            elif op == 'read': text = 'arg%d[i]' % meta[0]
+            elif op == 'point_read': text = 'arg%d[i]' % meta
+            elif op == 'fixed_point_read': text = 'arg%d[%d]' % meta
             else: need(False, 'invalid pointwise SSA operation', op=op)
             lines.append('        v%d = %s' % (i, text))
         for s,values in stores.items():

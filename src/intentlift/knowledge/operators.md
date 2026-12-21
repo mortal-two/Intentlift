@@ -20,6 +20,10 @@
 
 - `_cuda_math.py` 登记 CUDA 数学函数的类型和参数个数。普通 FP32 `sinf`、`cosf`、`log2f` 分别使用单参数 `I.sin`、`I.cos`、`I.log2`。三角函数用弧度。CUDA 的近似内建有独立的数值合同。保留 `I.rsqrt` 的直接倒平方根语义。
 - 标量数学调用的执行覆盖和签名见 `src/intentlift/validation/math_ops.py`。普通 FP32 `tanhf` 用 `I.tanh(value)` 保留双曲正切语义。标量路径支持 FP16、BF16、i32、i64 的同类加乘，i8、u8 读写及拓宽到 i32。保留 FP16、BF16 与 FP32 间的显式转换。FP32 向 i32 转换使用 `I.cast(x, I.i32)`，在定义域内向零截断。整数窄化及取值范围以 ABI 合同为准。
+- `I.fma(a, b, c)` 保留显式三操作数单次舍入。原来的分离乘加按源求值保留。`I.pow(a, b)` 使用两个 FP32 操作数。`I.isnan(x)` 和 `I.isfinite(x)` 使用 FP32 实参并返回布尔值，布尔视图标注为 `I.bool_`。
+- 有序执行器支持 `I.f64`、`I.i16` 视图读写，FP64 基本运算以及 `I.cast` 在 FP32 与 FP64 间的显式转换。按位重解释使用 `I.bitcast`，允许 `f32` 与 `i32`、`f64` 与 `i64` 各自双向重解释。窄整数运算及转换以具体 DSL 表达和验证器签名为准。
+- 正式 DSL 的 `I.atomic_add(view, keys, value, order="relaxed", in_bounds=True)`、`I.atomic_exchange(...)` 和 `I.atomic_cas(view, keys, compare, value, order="relaxed", in_bounds=True)` 使用一维 i32 `InOut` 目标、二维所有者下的一行 i32 键和标量 i32 更新值。三者返回更新前的 i32 成员。常量使用 `I.cast(7, I.i32)`。Lift 验证器支持只读 `keys[row, :]`（合同中的 `input_range` 必须证明目标范围）及 `I.column_index(owner, row)`，支持独立的旧值输出行及直接调用语句。同一目标在多成员行里只支持一次原子调用。保留原子更新、旧值、索引及影响结果的更新顺序。
+- `I.atomic_rmw(view, keys, value, kind="max", order="relaxed", in_bounds=True)` 使用同一索引合同和 i32 旧值返回规则。`kind` 接受 `add`、`exchange`、`max`、`min`、`and`、`or` 和 `xor`。`max`、`min` 是有符号 i32 比较，位操作保留 32 位位模式。同位宽的整数 `atomicSub` 可以使用 `I.atomic_add` 加上按 32 位回绕得到的相反数，保留返回旧值。`atomicInc` 与 `atomicDec` 的无符号边界更新必须保持原子性。并发目标需要能重试的 CAS 更新，单次 CAS 或加减无法覆盖边界语义。
 - 有序标量域的 `I.maximum_num` 接受两个 FP32 值。整数最大值可按源符号和位宽比较后选择原整数操作数，索引在归约和写回中保持整数类型。
 - 用 `I.f32(value)` 表达 FP32 常量。 `I.f16` 和 `I.bf16` 是类型标记。窄化使用 `I.cast(value, I.f16)` 或 `I.cast(value, I.bf16)`。
 - 有序标量路径的 `I.i64` 是类型标记，不能写成 `I.i64(...)`。由可验证的 index 值构建 i64 用 `I.cast(index_value, I.i64)`。若源效果只观察 i32 位模式，按实际运算证明低 32 位的等价性，使用执行器支持的同类型 i32 加法和乘法。只有在逐项证明符号和位宽后才可消去中间的宽化。

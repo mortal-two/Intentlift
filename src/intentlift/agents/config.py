@@ -8,6 +8,7 @@ from ..core.errors import LiftError
 
 
 DEFAULT_RESPONSES_MODEL = 'gpt-6.1-sol'
+API_FAILURE_KINDS = {'api_failure', 'api_authentication', 'api_configuration'}
 
 
 BACKENDS = {
