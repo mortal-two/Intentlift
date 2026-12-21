@@ -12,7 +12,8 @@ TYPES = {'f16': '__half', 'bf16': '__nv_bfloat16', 'f32': 'float', 'f64': 'doubl
          'i8': 'int8_t', 'u8': 'uint8_t', 'i16': 'int16_t', 'i32': 'int',
          'i64': 'int64_t', 'index': 'int', 'bool': 'bool'}
 UNSIGNED_TYPES = {'i32': 'unsigned', 'i64': 'uint64_t'}
-BINARY = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/'}
+BINARY = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/',
+          ast.BitAnd: '&', ast.BitOr: '|', ast.BitXor: '^'}
 NARROW_BINARY = {ast.Add: '__hadd', ast.Mult: '__hmul'}
 INDEX_OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.FloorDiv: '/', ast.Mod: '%'}
 INDEX_MIN, INDEX_MAX = -(1 << 31), (1 << 31) - 1
@@ -20,6 +21,7 @@ COMPARE = {ast.Lt: '<', ast.LtE: '<=', ast.Gt: '>', ast.GtE: '>=', ast.Eq: '==',
 FLOAT_CASTS = {('f16', 'f32'): '__half2float', ('f32', 'f16'): '__float2half_rn',
                ('bf16', 'f32'): '__bfloat162float', ('f32', 'bf16'): '__float2bfloat16_rn'}
 NATIVE_CASTS = {('f32', 'f64'), ('f64', 'f32'), ('index', 'i32'), ('index', 'i64'),
+                ('i32', 'i64'), ('i64', 'i32'),
                 ('i8', 'i32'), ('u8', 'i32'), ('index', 'f32'), ('i32', 'f32'), ('i64', 'f32')}
 CUDA_BITCASTS = {('f32', 'i32'): '__float_as_int', ('i32', 'f32'): '__int_as_float',
                  ('f64', 'i64'): '__double_as_longlong', ('i64', 'f64'): '__longlong_as_double'}
@@ -223,6 +225,10 @@ class OrderedKernel:
                 return (f'static_cast<{TYPES[ltype]}>('
                         f'static_cast<{unsigned}>({left}) {operator} '
                         f'static_cast<{unsigned}>({right}))', ltype)
+            if operation in (ast.BitAnd, ast.BitOr, ast.BitXor):
+                require(ltype in {'i32', 'i64'}, 'ordered bitwise operator requires an integer type',
+                        'bench_unsupported', **details)
+                return f'({left} {operator} {right})', ltype
             require(ltype in FLOAT_ARITHMETIC, 'ordered arithmetic operator is unsupported for this type',
                     'bench_unsupported', **details)
             return f'({left} {operator} {right})', ltype
@@ -278,8 +284,21 @@ class OrderedKernel:
                     'i32 literal out of range', 'generated_program_invalid')
             return f'({value})', 'i32'
         if self.op(node.func, 'cast') and len(node.args) == 2:
-            code, source = self.expression(node.args[0])
             target = self.dtype_tag(node.args[1])
+            operand = node.args[0]
+            negative = isinstance(operand, ast.UnaryOp) and isinstance(operand.op, ast.USub)
+            literal = operand.operand if negative else operand
+            if target in UNSIGNED_TYPES and isinstance(literal, ast.Constant) and type(literal.value) is int:
+                value = -literal.value if negative else literal.value
+                require(-(1 << 63) <= value < (1 << 63),
+                        'integer cast literal exceeds the signed index type',
+                        'generated_program_invalid', **call_location(node))
+                bits = int(target[1:])
+                value = (value + (1 << (bits - 1))) % (1 << bits) - (1 << (bits - 1))
+                if value == -(1 << 63):
+                    return '(-9223372036854775807LL - 1LL)', target
+                return f'static_cast<{TYPES[target]}>({value})', target
+            code, source = self.expression(operand)
             if target == source:
                 return code, source
             conversion = FLOAT_CASTS.get((source, target))

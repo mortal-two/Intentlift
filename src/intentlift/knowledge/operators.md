@@ -23,12 +23,13 @@
 - `I.fma(a, b, c)` 保留显式三操作数单次舍入。原来的分离乘加按源求值保留。`I.pow(a, b)` 使用两个 FP32 操作数。`I.isnan(x)` 和 `I.isfinite(x)` 使用 FP32 实参并返回布尔值，布尔视图标注为 `I.bool_`。
 - 有序执行器支持 `I.f64`、`I.i16` 视图读写，FP64 基本运算以及 `I.cast` 在 FP32 与 FP64 间的显式转换。按位重解释使用 `I.bitcast`，允许 `f32` 与 `i32`、`f64` 与 `i64` 各自双向重解释。窄整数运算及转换以具体 DSL 表达和验证器签名为准。
 - 正式 DSL 的 `I.atomic_add(view, keys, value, order="relaxed", in_bounds=True)`、`I.atomic_exchange(...)` 和 `I.atomic_cas(view, keys, compare, value, order="relaxed", in_bounds=True)` 使用一维 i32 `InOut` 目标、二维所有者下的一行 i32 键和标量 i32 更新值。三者返回更新前的 i32 成员。常量使用 `I.cast(7, I.i32)`。Lift 验证器支持只读 `keys[row, :]`（合同中的 `input_range` 必须证明目标范围）及 `I.column_index(owner, row)`，支持独立的旧值输出行及直接调用语句。同一目标在多成员行里只支持一次原子调用。保留原子更新、旧值、索引及影响结果的更新顺序。
-- `I.atomic_rmw(view, keys, value, kind="max", order="relaxed", in_bounds=True)` 使用同一索引合同和 i32 旧值返回规则。`kind` 接受 `add`、`exchange`、`max`、`min`、`and`、`or` 和 `xor`。`max`、`min` 是有符号 i32 比较，位操作保留 32 位位模式。同位宽的整数 `atomicSub` 可以使用 `I.atomic_add` 加上按 32 位回绕得到的相反数，保留返回旧值。`atomicInc` 与 `atomicDec` 的无符号边界更新必须保持原子性。并发目标需要能重试的 CAS 更新，单次 CAS 或加减无法覆盖边界语义。
+- `I.atomic_rmw(view, keys, value, kind="max", order="relaxed", in_bounds=True)` 使用同一索引合同和 i32 旧值返回规则。`kind` 接受 `add`、`exchange`、`max`、`min`、`and`、`or` 和 `xor`。`max`、`min` 是有符号 i32 比较，位操作保留 32 位位模式。同位宽的整数 `atomicSub` 可以使用 `I.atomic_add` 加上按 32 位回绕得到的相反数，保留返回旧值。
+- `I.atomic_update(view, keys, lambda old: replacement, order="relaxed", in_bounds=True)` 对每个键以 CAS 重试提交替换值，返回成功更新前的旧值。索引和目标与 `I.atomic_cas` 相同。lambda 只能读取旧值，接受 `I.cast(literal, I.i32)` 常量、i32 加减乘和按位与或异或、标量比较和条件表达式。CUDA 的 `atomicInc`、`atomicDec` 可以生成此形式。以 `a ^ I.cast(-2147483648, I.i32)` 将无符号顺序映射为有符号顺序。要按解析后的签名核对 unsigned int 指针和操作数。若底层存储是 i32 且通过同位宽指针转换访问，须保留位模式。旧值写回使用独立输出行，忽略旧值时可直接调用；此时可用已存在的二维键视图作为并行域。
 - 有序标量域的 `I.maximum_num` 接受两个 FP32 值。整数最大值可按源符号和位宽比较后选择原整数操作数，索引在归约和写回中保持整数类型。
 - 用 `I.f32(value)` 表达 FP32 常量。 `I.f16` 和 `I.bf16` 是类型标记。窄化使用 `I.cast(value, I.f16)` 或 `I.cast(value, I.bf16)`。
 - 有序标量路径的 `I.i64` 是类型标记，不能写成 `I.i64(...)`。由可验证的 index 值构建 i64 用 `I.cast(index_value, I.i64)`。若源效果只观察 i32 位模式，按实际运算证明低 32 位的等价性，使用执行器支持的同类型 i32 加法和乘法。只有在逐项证明符号和位宽后才可消去中间的宽化。
 - 有序标量路径支持从 `index`、`i32`、`i64` 显式转换到 `f32`。CUDA 无符号值仅在已证明转换前的数值与有符号表示相同时使用该路径。`I.ordered(stop)` 和 `I.ordered(start, stop)` 按原顺序执行半开区间，端点需可证明落在执行器的有符号索引范围内。
-- 有序标量路径支持 `i32` 和 `i64` 同位宽的加、减、乘。混合操作数必须按源码的转换位置显式统一类型。
+- 有序标量路径支持 `i32` 和 `i64` 同位宽的加、减、乘及按位与、或、异或，也支持两种类型间的显式符号扩展与截断。混合操作数必须按源码的转换位置显式统一类型。
 - 对 `InOut` 的部分写回，将非单点的外层并行坐标直接保留在同一组地址轴上。对该视图的读写都须保留这些坐标，其余轴可由有界有序循环或局部表达式确定。单一并行成员允许有界部分写回。`Out` 仍须覆盖整个输出视图。
 - 混合精度成员表达式按 CUDA 节点的实际输出类型建模，保留每次显式拓宽和窄化。FP16 加法后转 FP32 应先保留 FP16 舍入，再拓宽给后续表达式。
 - 对已证明的 FP16 负无穷生成 `I.cast(-I.inf, I.f16)`。一般 FP16 取负使用 `I.cast(I.f32(-0.0) - I.cast(value, I.f32), I.f16)`，保留原操作的结果类型和零的符号。确认 AST 中取负的唯一直接实参，再应用这条规则。

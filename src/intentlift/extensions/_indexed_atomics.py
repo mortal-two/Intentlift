@@ -9,7 +9,7 @@ def capture(parsed, context, registry):
     abi = c['parameters']
     ps = [p for p in children(fn) if p.get('kind') == 'ParmVarDecl']
     calls = [n for n in walk(fn) if n.get('kind') == 'CallExpr']
-    if not any(z.get('kind') == 'DeclRefExpr' and z.get('referencedDecl', {}).get('name') in {'atomicAdd', 'atomicExch', 'atomicCAS', 'atomicMax', 'atomicMin', 'atomicAnd', 'atomicOr', 'atomicXor', 'atomicSub'} for n in calls for z in walk(n)):
+    if not any(z.get('kind') == 'DeclRefExpr' and z.get('referencedDecl', {}).get('name') in {'atomicAdd', 'atomicExch', 'atomicCAS', 'atomicMax', 'atomicMin', 'atomicAnd', 'atomicOr', 'atomicXor', 'atomicSub', 'atomicInc', 'atomicDec'} for n in calls for z in walk(n)):
         return registry.decline('No supported atomic effects')
     def need(ok, message):
         require(ok, message, 'capability_missing')
@@ -24,8 +24,9 @@ def capture(parsed, context, registry):
              'atomic ABI requires positive i32 pointer views')
         bindings[p['id']] = s
     outs = [s for s,a in enumerate(abi) if a['mode'] == 'output']
-    need(bool(outs) and all(len(abi[s]['shape']) == 2 for s in outs), 'atomic old values require rank-two owners')
-    owner = outs[0]; shape = abi[owner]['shape']; total = math.prod(shape)
+    owners = outs or [s for s,a in enumerate(abi) if a['mode'] == 'input' and len(a['shape']) == 2]
+    need(bool(owners) and all(len(abi[s]['shape']) == 2 for s in outs), 'atomic effects require rank-two owners')
+    owner = owners[0]; shape = abi[owner]['shape']; total = math.prod(shape)
     need(all(abi[s]['shape'] == shape for s in outs), 'atomic old-value owner domains differ')
     need(c['grid'][1:] == c['block'][1:] == [1,1] and c['shared_mem'] == 0
          and all(type(d) is int and d > 0 for d in c['grid']+c['block'])
@@ -97,21 +98,55 @@ def capture(parsed, context, registry):
             need(abi[dest]['mode'] == 'output' and dest not in written and concrete(idx) == expected, 'atomic old-value store must cover independent owner domain once')
             written.add(dest)
         else: call = stmt
-        ref, args = callee(unwrap(call)); d = callee_declaration(ref)
+        # Old-value stores may explicitly or implicitly convert the unsigned
+        # return to int. CUDA's same-width integer conversion preserves the
+        # low 32 bits, already represented by the DSL atomic's i32 result.
+        # Do not erase arithmetic, narrowing, or floating-point conversions.
+        if dest is not None:
+            need(qual_type(call) == 'int', 'atomic old-value store requires an i32 result')
+            while call.get('kind') in {'ParenExpr', 'ImplicitCastExpr', 'CStyleCastExpr', 'CXXStaticCastExpr'}:
+                operands = children(call)
+                need(len(operands) == 1, 'atomic result conversion requires one operand')
+                operand = operands[0]
+                need(qual_type(call) in {'int', 'unsigned int'}
+                     and qual_type(operand) in {'int', 'unsigned int'}
+                     and (call.get('kind') == 'ParenExpr'
+                          or (call.get('castKind') == 'NoOp' and qual_type(call) == qual_type(operand))
+                          or call.get('castKind') == 'IntegralCast'),
+                     'atomic old-value conversion must preserve all 32 bits')
+                call = operand
+        else:
+            call = unwrap(call)
+        ref, args = callee(call); d = callee_declaration(ref)
         ops = {'atomicAdd':('atomic_add',2), 'atomicExch':('atomic_exchange',2), 'atomicCAS':('atomic_cas',3),
                'atomicMax':('max',2), 'atomicMin':('min',2),
                'atomicAnd':('and',2), 'atomicOr':('or',2), 'atomicXor':('xor',2),
-               'atomicSub':('sub',2)}
+               'atomicSub':('sub',2), 'atomicInc':('inc',2), 'atomicDec':('dec',2)}
         need(d['name'] in ops, 'unsupported call in atomic member body')
         op, count = ops[d['name']]
-        need(len(args) == count and qual_type(d) == 'int (int *'+', int'*(count-1)+')' and qual_type(call) == 'int', 'atomic overload signature mismatch')
-        ptr = unwrap(args[0]); need(ptr.get('kind') == 'UnaryOperator' and ptr.get('opcode') == '&', 'atomic target requires address of subscript')
+        unsigned = op in {'inc','dec'}
+        ty = 'unsigned int' if unsigned else 'int'
+        need(len(args) == count and qual_type(d) == ty+' ('+ty+' *'+(', '+ty)*(count-1)+')' and qual_type(call) == ty, 'atomic overload signature mismatch')
+        ptr = unwrap(args[0])
+        if unsigned:
+            need(ptr.get('kind') == 'CStyleCastExpr' and ptr.get('castKind') == 'BitCast'
+                 and qual_type(ptr) == 'unsigned int *' and len(children(ptr)) == 1
+                 and qual_type(children(ptr)[0]) == 'int *', 'unsigned atomic requires same-width i32 pointer bitcast')
+            ptr = unwrap(children(ptr)[0])
+        need(ptr.get('kind') == 'UnaryOperator' and ptr.get('opcode') == '&', 'atomic target requires address of subscript')
         target, idx = access(children(ptr)[0]); ks = key(idx)
         need(abi[target]['mode'] == 'inout' and len(abi[target]['shape']) == 1 and target not in targets, 'atomic target must be an independent rank-one InOut')
         r = abi[ks].get('input_range')
         need(isinstance(r, (list,tuple)) and len(r) == 2 and 0 <= r[0] <= r[1] < abi[target]['shape'][0], 'immutable key range does not prove atomic bounds')
         targets.add(target)
-        values = [scalar(a) for a in args[1:]]
+        if unsigned:
+            limit = unwrap(args[1])
+            need(limit.get('kind') == 'IntegerLiteral' and qual_type(limit) == 'unsigned int'
+                 and 0 <= int(limit['value']) < (1 << 32), 'unsigned atomic limit requires u32 literal')
+            v = int(limit['value'])
+            values = [v if v < (1 << 31) else v - (1 << 32)]
+        else:
+            values = [scalar(a) for a in args[1:]]
         if op == 'sub':
             # CUDA integer atomic subtraction is modulo 2**32, including INT_MIN.
             values[0] = ((-values[0] + (1 << 31)) % (1 << 32)) - (1 << 31)
@@ -128,7 +163,17 @@ def emit(program, context, registry):
     lines = ['import intentdsl as I','','@I.kernel(fast_math=False, denormal_fp_math="ieee")',f'def lifted({anns}):',f'    for row in I.parallel(arg{owner}.dim(0)):']
     for op,target,ks,vals,dest in program['expression']['effects']:
         args = ', '.join([f'arg{target}',f'arg{ks}[row, :]']+[f'I.cast({v}, I.i32)' for v in vals])
-        if op in {'max', 'min', 'and', 'or', 'xor'}:
+        if op in {'inc', 'dec'}:
+            limit = f'I.cast({vals[0]}, I.i32)'
+            bias = 'I.cast(-2147483648, I.i32)'
+            lhs = f'(old ^ {bias})'
+            rhs = f'({limit} ^ {bias})'
+            if op == 'inc':
+                replacement = f'I.cast(0, I.i32) if {lhs} >= {rhs} else old + I.cast(1, I.i32)'
+            else:
+                replacement = f'{limit} if old == I.cast(0, I.i32) else ({limit} if {lhs} > {rhs} else old - I.cast(1, I.i32))'
+            call = f'I.atomic_update(arg{target}, arg{ks}[row, :], lambda old: {replacement}, order="relaxed", in_bounds=True)'
+        elif op in {'max', 'min', 'and', 'or', 'xor'}:
             call = f'I.atomic_rmw({args}, kind="{op}", order="relaxed", in_bounds=True)'
         else:
             call = f'I.{op}({args}, order="relaxed", in_bounds=True)'

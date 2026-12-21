@@ -56,7 +56,7 @@ static inline int lift_atomic_xor(int *ptr, int value) { return __atomic_fetch_x
 def atomic_name(node, namespace):
     if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
             and isinstance(node.func.value, ast.Name) and node.func.value.id == namespace
-            and (node.func.attr == 'atomic_rmw' or node.func.attr in OPERATIONS)):
+            and (node.func.attr in {'atomic_rmw', 'atomic_update'} or node.func.attr in OPERATIONS)):
         return node.func.attr
     return None
 
@@ -168,6 +168,8 @@ class IndexedAtomics:
             require(isinstance(kind, str) and kind in RMW_OPERATIONS,
                     'unsupported atomic RMW kind', 'generated_program_invalid', **location)
             arity, cuda_op, host_op = RMW_OPERATIONS[kind]
+        elif name == 'atomic_update':
+            arity = 3
         else:
             arity, cuda_op, host_op = OPERATIONS[name]
         require(len(node.keywords) == 2 + rmw and flags.keys() == {'order', 'in_bounds'}
@@ -181,17 +183,70 @@ class IndexedAtomics:
                 'indexed atomics require a rank-one i32 InOut view', 'generated_program_invalid', **location)
         require(slot not in self.atomic_targets or self.shape[1] == 1,
                 'multiple atomic operations on one view require a single member per row', 'bench_unsupported', **location)
-        key, *operands = (self.member(arg) for arg in node.args[1:])
+        key = self.member(node.args[1])
         require(key.row and key.bounds is not None and 0 <= key.bounds[0] <= key.bounds[1] < view['shape'][0],
                 'atomic key must have a proven in-bounds i32 row range', 'bench_unsupported', **location)
+        self.atomic_targets.add(slot)
+        address = f'&p{slot}[{key.code}]'
+        if name == 'atomic_update':
+            return self.update(node.args[2], address)
+        operands = [self.member(arg) for arg in node.args[2:]]
         require(all(not value.row for value in operands), 'atomic update values must be scalar i32',
                 'generated_program_invalid', **location)
-        self.atomic_targets.add(slot)
         op = host_op if self.cpu else cuda_op
         result = f'v{len(self.lines)}'
-        arguments = ', '.join([f'&p{slot}[{key.code}]', *(value.code for value in operands)])
+        arguments = ', '.join([address, *(value.code for value in operands)])
         self.lines.append(f'int {result} = {op}({arguments});')
         return Member(result, True)
+
+    def update(self, transform, address):
+        from .ordered import OrderedKernel
+
+        require(isinstance(transform, ast.Lambda) and len(transform.args.args) == 1
+                and not (transform.args.posonlyargs or transform.args.kwonlyargs or transform.args.defaults
+                         or transform.args.vararg or transform.args.kwarg),
+                'atomic update requires one old-value argument', 'generated_program_invalid',
+                line=transform.lineno)
+        old_arg = transform.args.args[0].arg
+        result = f'v{len(self.lines)}'
+        expected = f'{result}_expected'
+        evaluator = OrderedKernel(self.namespace, None, {}, cpu=self.cpu)
+        evaluator.values[old_arg] = (expected, 'i32', None)
+        self.check_replacement(transform.body, old_arg)
+        replacement, dtype = evaluator.expression(transform.body)
+        require(dtype == 'i32', 'atomic replacement must be i32', 'generated_program_invalid',
+                line=transform.lineno)
+        cas = 'lift_atomic_cas' if self.cpu else 'atomicCAS'
+        self.lines.extend([
+            f'int {result} = 0;', f'int {expected};', 'do {',
+            f'    {expected} = {result};',
+            f'    {result} = {cas}({address}, {expected}, {replacement});',
+            f'}} while ({result} != {expected});',
+        ])
+        return Member(result, True)
+
+    def check_replacement(self, node, old_arg):
+        if isinstance(node, ast.Call):
+            require(self.call(node, 'cast', 2) and not self.member(node).row,
+                    'atomic update constants must use I.cast(literal, I.i32)',
+                    'generated_program_invalid', **call_location(node))
+            return
+        if isinstance(node, ast.Name) and node.id == old_arg:
+            return
+        if isinstance(node, ast.Constant) and type(node.value) is bool:
+            return
+        if isinstance(node, ast.IfExp):
+            children = (node.test, node.body, node.orelse)
+        elif isinstance(node, ast.Compare) and len(node.ops) == 1:
+            children = (node.left, node.comparators[0])
+        elif isinstance(node, ast.BinOp) and isinstance(
+                node.op, (ast.Add, ast.Sub, ast.Mult, ast.BitAnd, ast.BitOr, ast.BitXor)):
+            children = (node.left, node.right)
+        else:
+            raise LiftError('generated_program_invalid', 'atomic replacement must be pure i32 or boolean',
+                            line=node.lineno, column=node.col_offset + 1)
+        for child in children:
+            self.check_replacement(child, old_arg)
 
     def lower(self):
         require(self.outputs | self.atomic_targets == {p['position'] for p in self.views.values() if p['mode'] != 'input'},
