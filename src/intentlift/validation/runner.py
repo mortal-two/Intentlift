@@ -26,6 +26,10 @@ def prepare(contract, values, expected, device='cuda'):
     arguments, guards = [], []
     for i, parameter in enumerate(contract['parameters']):
         dtype = parameter['dtype']
+        if parameter['kind'] == 'scalar':
+            arguments.append(values[i])
+            guards.append(None)
+            continue
         if parameter['mode'] == 'output':
             reference = expected[i].value
             initial = (np.bitwise_not(reference) if dtype not in FLOAT_DTYPES else
@@ -36,21 +40,46 @@ def prepare(contract, values, expected, device='cuda'):
         if dtype == 'bf16':
             value = value.view(torch.bfloat16)
         padding = GUARD_BYTES // value.element_size()
-        storage = torch.empty(value.numel() + 2 * padding, dtype=value.dtype, device=device)
+        shape = tuple(parameter['shape'])
+        strides = tuple(parameter.get('strides') or _contiguous_strides(shape))
+        offset = parameter.get('offset', 0)
+        extent = offset + 1 + sum((size - 1) * stride for size, stride in zip(shape, strides))
+        storage = torch.empty(extent + 2 * padding, dtype=value.dtype, device=device)
         raw = storage.view(torch.uint8)
-        raw[:GUARD_BYTES].fill_(GUARD_PATTERN)
-        raw[-GUARD_BYTES:].fill_(GUARD_PATTERN)
-        argument = storage[padding:-padding].view(value.shape)
+        raw.fill_(GUARD_PATTERN)
+        argument = torch.as_strided(storage, shape, strides, storage_offset=padding + offset)
         argument.copy_(value)
         arguments.append(argument)
-        guards.append(raw)
+        if argument.is_contiguous() and not offset:
+            guards.append((raw, None))
+        else:
+            protected = torch.ones_like(storage, dtype=torch.bool)
+            protected.as_strided(shape, strides, padding + offset).fill_(False)
+            guards.append((raw, protected.repeat_interleave(value.element_size())))
     return arguments, guards
+
+
+def _contiguous_strides(shape):
+    strides = []
+    stride = 1
+    for size in reversed(shape):
+        strides.append(stride)
+        stride *= size
+    return tuple(reversed(strides))
 
 
 def check_guards(guards, condition, *, generated=False):
     kind = 'generated_program_invalid' if generated else 'source_contract_invalid'
     side = 'generated DSL' if generated else 'original CUDA'
-    for slot, raw in enumerate(guards):
+    for slot, guard in enumerate(guards):
+        if guard is None:
+            continue
+        raw, protected = guard
+        if protected is not None:
+            require(bool((raw[protected] == GUARD_PATTERN).all()),
+                    f'{side} modified memory outside the logical view', kind, slot=slot,
+                    stage='validation.compare', diagnostic_code='buffer_guard_modified', validation_condition=condition)
+            continue
         require(bool((raw[:GUARD_BYTES] == GUARD_PATTERN).all()
                      & (raw[-GUARD_BYTES:] == GUARD_PATTERN).all()),
                 f'{side} wrote beyond a declared ABI view', kind, stage='validation.compare',
@@ -75,6 +104,8 @@ def prepare_workspace(work):
 
 def compare_argument(contract, parameter, actual, values, expected, condition, *, generated=False):
     slot = parameter['position']
+    if parameter['kind'] == 'scalar':
+        return None
     invalid = 'generated_program_invalid' if generated else 'source_contract_invalid'
     side = 'generated DSL' if generated else 'original CUDA'
     if parameter['mode'] == 'input':
@@ -96,11 +127,14 @@ def check_original(contract, nvcc, work):
     """Check the original program before starting a potentially long repair session."""
     cuda = CudaProgram(contract, nvcc, prepare_workspace(work))
     try:
-        for condition, values, expected in validation_cases(contract):
-            original, original_guards = prepare(contract, values, expected)
+        for bound, condition, values, expected in validation_cases(contract):
+            cuda.contract = bound
+            original, original_guards = prepare(bound, values, expected)
             run_condition(cuda, original, condition, stage='cuda.execute')
             check_guards(original_guards, condition)
             for parameter, buffer in zip(contract['parameters'], original):
+                if parameter['kind'] == 'scalar':
+                    continue
                 outcome = compare_argument(contract, parameter, read_buffer(buffer, parameter['dtype']),
                                            values, expected, condition)
                 if outcome is not None and not outcome['passed']:
@@ -124,32 +158,45 @@ def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
     (work / 'generated.intent.py').write_bytes(artifact)
     source_digest = hashlib.sha256(artifact).hexdigest()
     source = artifact.decode()
-    try:
-        if dsl_backend == 'cpu':
-            from .cpu import CpuProgram
-            dsl = CpuProgram(source, contract, work)
-        else:
-            dsl = DslProgram(source, contract, work, nvcc)
-    except LiftError as exc:
-        exc.details.setdefault('stage', 'intentdsl.prepare')
-        raise
+    dsl = None
+    previous = None
     cuda = None
     records = []
     try:
         cuda = CudaProgram(contract, nvcc, work)
-        for condition, values, expected in validation_cases(contract):
+        for bound, condition, values, expected in validation_cases(contract):
+            cuda.contract = bound
+            if previous != bound['parameters']:
+                if dsl is not None:
+                    dsl.close()
+                    dsl = None
+                folder = work / f'layout_{len(records)}'
+                folder.mkdir()
+                try:
+                    if dsl_backend == 'cpu':
+                        from .cpu import CpuProgram
+                        dsl = CpuProgram(source, bound, folder)
+                    else:
+                        dsl = DslProgram(source, bound, folder, nvcc)
+                except LiftError as exc:
+                    exc.details.setdefault('stage', 'intentdsl.prepare')
+                    exc.details.setdefault('condition', condition)
+                    raise
+                previous = bound['parameters']
             digest = hashlib.sha256()
             for slot, value in sorted(values.items()):
                 digest.update(str(slot).encode())
                 digest.update(value.tobytes())
-            original, original_guards = prepare(contract, values, expected)
-            converted, converted_guards = prepare(contract, values, expected, device=dsl_backend)
+            original, original_guards = prepare(bound, values, expected)
+            converted, converted_guards = prepare(bound, values, expected, device=dsl_backend)
             run_condition(cuda, original, condition, stage='cuda.execute')
             check_guards(original_guards, condition)
             run_condition(dsl, converted, condition, stage='intentdsl.execute')
             check_guards(converted_guards, condition, generated=True)
             outputs = []
             for i, p in enumerate(contract['parameters']):
+                if p['kind'] == 'scalar':
+                    continue
                 left = read_buffer(original[i], p['dtype'])
                 right = read_buffer(converted[i], p['dtype'])
                 cuda_error = compare_argument(contract, p, left, values, expected, condition)
@@ -162,8 +209,9 @@ def run(contract, dsl_source, nvcc, work, dsl_backend='cuda'):
             records.append({'condition': condition, 'input_sha256': digest.hexdigest(),
                             'passed': all(o['passed'] for o in outputs), 'outputs': outputs})
     except BaseException:
-        with suppress(LiftError):
-            dsl.close()
+        if dsl is not None:
+            with suppress(LiftError):
+                dsl.close()
         if cuda is not None:
             with suppress(LiftError):
                 cuda.close()

@@ -4,6 +4,7 @@ import hashlib
 from pathlib import Path
 import subprocess
 from ..core.cuda_input import cubin_command
+from .abi import argument_type, argument_value
 from .errors import require
 
 
@@ -67,16 +68,30 @@ class CudaProgram:
         self.module, = check(driver.cuModuleLoadData(self.image), 'cuModuleLoadData')
         try:
             self.function = kernel_function(driver, self.module, contract['entry'], contract.get('entry_symbol'))
+            if hasattr(driver, 'cuFuncGetParamInfo'):
+                for slot, parameter in enumerate(contract['parameters']):
+                    result = driver.cuFuncGetParamInfo(self.function, slot)
+                    require(result[0] != driver.CUresult.CUDA_ERROR_INVALID_VALUE,
+                            'extra CUDA argument', 'source_contract_invalid', slot=slot)
+                    _, width = check(result, 'cuFuncGetParamInfo')
+                    require(width == ctypes.sizeof(argument_type(parameter)),
+                            'CUDA argument width mismatch', 'source_contract_invalid', slot=slot,
+                            cuda_bytes=width, declared_bytes=ctypes.sizeof(argument_type(parameter)))
+                result = driver.cuFuncGetParamInfo(self.function, len(contract['parameters']))
+                require(result[0] == driver.CUresult.CUDA_ERROR_INVALID_VALUE,
+                        'missing CUDA arguments', 'source_contract_invalid')
         except Exception:
             self.close()
             raise
 
     def run(self, arguments):
         import torch
-        pointers = tuple(ctypes.c_void_p(a.data_ptr()) for a in arguments)
-        types = tuple(ctypes.c_void_p for _ in arguments)
+        parameters = self.contract['parameters']
+        require(len(arguments) == len(parameters), 'CUDA argument count mismatch')
+        types = tuple(argument_type(p) for p in parameters)
+        values = tuple(argument_value(a, p) for a, p in zip(arguments, parameters))
         check(self.driver.cuLaunchKernel(self.function, *self.contract['grid'], *self.contract['block'],
-                                        self.contract['shared_mem'], 0, (pointers, types), 0), 'cuLaunchKernel')
+                                         self.contract['shared_mem'], 0, (values, types), 0), 'cuLaunchKernel')
         torch.cuda.synchronize()
 
     def close(self):

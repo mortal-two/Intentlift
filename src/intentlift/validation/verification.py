@@ -7,10 +7,11 @@ from zipfile import BadZipFile
 
 import numpy as np
 
+from .abi import bind_layout
 from .cases import STORAGE_DTYPES, inputs
 from .errors import require
 from .numerics import default_policy
-from .reference import Expected, FLOAT_DTYPES, evaluate
+from .reference import Expected, FLOAT_DTYPES, INTEGER_DTYPES, evaluate
 
 
 def output_policies(parameters, overrides):
@@ -56,7 +57,7 @@ def check_input_ranges(parameters, name, values):
 
 def decode_case(data, parameters, name):
     input_keys = {f"input_{p['position']}": p for p in parameters if p['mode'] != 'output'}
-    expected_keys = {f"expected_{p['position']}": p for p in parameters if p['mode'] != 'input'}
+    expected_keys = {f"expected_{p['position']}": p for p in parameters if p['kind'] == 'pointer' and p['mode'] != 'input'}
     fp64_keys = {f"fp64_expected_{p['position']}" for p in expected_keys.values() if p['dtype'] in FLOAT_DTYPES}
     preserve_keys = {f"preserve_{p['position']}" for p in expected_keys.values() if p['mode'] == 'inout'}
     values, expected = {}, {}
@@ -65,16 +66,21 @@ def decode_case(data, parameters, name):
             required = input_keys.keys() | expected_keys.keys()
             require(required <= set(arrays.files) <= required | fp64_keys | preserve_keys,
                     f'{name} must provide the declared inputs and expected outputs', 'source_contract_invalid')
+            parameters = bind_layout(parameters, arrays, name)
             for key, parameter in (input_keys | expected_keys).items():
+                parameter = parameters[parameter['position']]
                 array = arrays[key]
                 dtype = np.dtype(STORAGE_DTYPES[parameter['dtype']])
                 if parameter['dtype'] == 'bf16' and array.dtype == np.uint16:
                     array = array.view(dtype)
-                require(array.dtype == dtype and array.shape == tuple(parameter['shape']),
+                shape = tuple(parameter.get('shape', []))
+                require(array.dtype == dtype and
+                        ((parameter['kind'] == 'scalar' and array.shape in ((), (1,))) or
+                         (parameter['kind'] == 'pointer' and array.shape == shape)),
                         f'{name}/{key} differs from its CUDA dtype or shape', 'source_contract_invalid')
                 slot = parameter['position']
                 if key in input_keys:
-                    values[slot] = np.ascontiguousarray(array)
+                    values[slot] = (np.asarray(array).reshape(()).copy() if parameter['kind'] == 'scalar' else np.ascontiguousarray(array))
                 else:
                     fp64_key = f'fp64_expected_{slot}'
                     preserve_key = f'preserve_{slot}'
@@ -92,10 +98,10 @@ def decode_case(data, parameters, name):
                     require(output.value[mask].tobytes() == values[slot][mask].tobytes(),
                             f'{name} expects a change at a protected InOut position', 'source_contract_invalid',
                             slot=slot)
-    except (AttributeError, EOFError, OSError, TypeError, ValueError, BadZipFile):
+    except (AttributeError, EOFError, OSError, ValueError, BadZipFile):
         require(False, f'{name} must be an NPZ archive of numeric arrays', 'source_contract_invalid')
     check_input_ranges(parameters, name, values)
-    return values, expected
+    return values, expected, parameters
 
 
 def configure(contract, verification, base):
@@ -112,7 +118,8 @@ def configure(contract, verification, base):
                 'verification cases require a named NPZ file', 'source_contract_invalid')
         path = (base / path).resolve()
         data = read_case(path)
-        decode_case(data, parameters, name)
+        values, _, bound = decode_case(data, parameters, name)
+        bind_contract(contract, bound, values)
         files[name] = str(path)
         digests[name] = sha256(data).hexdigest()
     contract['case_files'] = files
@@ -124,16 +131,30 @@ def configure(contract, verification, base):
     }
 
 
+def bind_contract(contract, parameters, values):
+    symbols = {symbol: size for p, bound in zip(contract['parameters'], parameters)
+               for symbol, size in zip(p['shape'], bound['shape']) if isinstance(symbol, str)}
+    symbols.update({p['name']: int(values[p['position']].item()) for p in parameters
+                    if p['kind'] == 'scalar' and p['dtype'] in INTEGER_DTYPES})
+    result = dict(contract, parameters=parameters)
+    for field in ('grid', 'block'):
+        dims = [symbols.get(d, d) for d in contract[field]]
+        require(all(type(d) is int and 0 < d <= 2147483647 for d in dims),
+                'launch requires a positive dimension or a bound integer symbol', 'source_contract_invalid')
+        result[field] = dims
+    return result
+
+
 def validation_cases(contract):
     files = contract.get('case_files')
     if files is None:
         for name, values in inputs(contract):
             check_input_ranges(contract['parameters'], name, values)
-            yield name, values, evaluate(contract, values, STORAGE_DTYPES)
+            yield contract, name, values, evaluate(contract, values, STORAGE_DTYPES)
         return
     for name, path in files.items():
         data = read_case(path)
         require(sha256(data).hexdigest() == contract['validation']['case_sha256'][name],
                 f'verification data changed for {name}', 'source_contract_invalid')
-        values, expected = decode_case(data, contract['parameters'], name)
-        yield name, values, expected
+        values, expected, parameters = decode_case(data, contract['parameters'], name)
+        yield bind_contract(contract, parameters, values), name, values, expected

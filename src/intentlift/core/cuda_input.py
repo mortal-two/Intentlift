@@ -428,7 +428,7 @@ def parse(request, overloads=(), ast_rules=None):
         normalize(node, source, path, request["entry"], function_kinds, source_text_kinds, locations, line_starts)
     contract = {key: request[key] for key in ("grid", "block", "shared_mem")}
     contract["parameters"] = [
-        {key: parameter[key] for key in ("position", "name", "dtype", "shape", "mode", "kind", "input_range")
+        {key: parameter[key] for key in ("position", "name", "dtype", "shape", "mode", "kind", "input_range", "strides", "offset")
          if key in parameter}
         for parameter in request["parameters"]
     ]

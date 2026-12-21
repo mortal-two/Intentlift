@@ -23,7 +23,7 @@ def capture(parsed, context, registry):
             or (contract['grid'] == [1, 1, 1] and not guarded)):
         return signed_byte_pointwise.capture(parsed, context, registry)
     outputs = [slot for slot, p in enumerate(abi) if p['mode'] != 'input']
-    require(len(outputs) == 1 and all(p['mode'] in {'input', 'output'} for p in abi),
+    require(len(outputs) == 1 and all(p['mode'] in {'input', 'output', 'inout'} for p in abi),
             'guarded pointwise requires independent inputs and one output')
     shape = tuple(abi[outputs[0]]['shape'])
     require(len(shape) in {1, 2} and all(type(d) is int and d > 0 for d in shape),
@@ -40,9 +40,9 @@ def capture(parsed, context, registry):
     bindings = {}
     for slot, (decl, info) in enumerate(zip(params, abi)):
         ty = qual_type(decl).replace('__restrict', '').strip()
-        require(ty.removeprefix('const ') == 'float *' and info['name'] == decl['name']
+        require(ty.removeprefix('const ') == ('float' if info.get('kind') == 'scalar' else 'float *') and info['name'] == decl['name']
                 and (info['mode'] == 'input' or not ty.startswith('const '))
-                and len(info['shape']) in {1, 2}
+                and (len(info['shape']) in {1, 2} or info.get('kind') == 'scalar' and info['shape'] == [] and info['mode'] == 'input')
                 and all(type(d) is int and d > 0 for d in info['shape']),
                 'guarded pointwise requires compatible f32 parameter views')
         bindings[decl['id']] = {**info, 'slot': slot}
@@ -70,12 +70,14 @@ def capture(parsed, context, registry):
                 refs = {(p.get('referencedDecl', {}).get('name'), qual_type(p))
                         for p in walk(node) if p['kind'] == 'DeclRefExpr'}
                 members = {p.get('name') for p in walk(node) if p['kind'] == 'MemberExpr'}
-                if refs == {('blockDim', 'const __cuda_builtin_blockDim_t')}:
+                if refs in ({('blockDim', 'const __cuda_builtin_blockDim_t')},
+                            {('gridDim', 'const __cuda_builtin_gridDim_t')}):
                     require(len(members) == 1 and next(iter(members)) in {
                         '__fetch_builtin_x', '__fetch_builtin_y', '__fetch_builtin_z'},
                         'expected a checked CUDA block dimension')
                     axis = next(iter(members))
-                    values = (block['xyz'.index(axis[-1])],) * lanes
+                    dims = block if next(iter(refs))[0] == 'blockDim' else grid
+                    values = (dims['xyz'.index(axis[-1])],) * lanes
                 else:
                     values = index_values(node, lanes, block=block_coord)
             elif kind == 'IntegerLiteral':
@@ -117,12 +119,19 @@ def capture(parsed, context, registry):
         condition, body = children(branch)
         condition = unwrap(condition)
         require(condition['kind'] == 'BinaryOperator' and condition.get('opcode') in INDEX_COMPARE
-                and body['kind'] == 'CompoundStmt', 'expected a pure integer output guard')
+                , 'expected a pure integer output guard')
         lhs, rhs = (evaluate(term) for term in children(condition))
         active = tuple(i for i, (a, b) in enumerate(zip(lhs, rhs))
                        if INDEX_COMPARE[condition['opcode']](a, b))
-        require(len(children(body)) == 1, 'guarded pointwise needs one assignment')
-        destination, value = assignment(children(body)[0])
+        updates = children(body) if body['kind'] == 'CompoundStmt' else [body]
+        require(len(updates) == 1, 'guarded pointwise needs one assignment')
+        update = updates[0]
+        if update['kind'] == 'CompoundAssignOperator':
+            require(update.get('opcode') in {'+=', '-=', '*=', '/='}
+                    and qual_type(update) == 'float', 'unsupported guarded compound update')
+            destination, value = children(update)
+        else:
+            destination, value = assignment(update)
         return active, destination, value, evaluate
 
     stores = []
@@ -141,11 +150,18 @@ def capture(parsed, context, registry):
         require(base['kind'] == 'DeclRefExpr' and base['referencedDecl']['id'] in bindings,
                 'guarded member must access an ABI parameter')
         info = bindings[base['referencedDecl']['id']]
-        require(info['mode'] == mode, 'guarded member access effect mismatch')
+        require(info['mode'] == mode or info['mode'] == 'inout', 'guarded member access effect mismatch')
         values = []
         for active, _, _, evaluate in stores:
             indices = evaluate(index)
-            values.extend(indices[i] for i in active)
+            physical = [indices[i] for i in active]
+            strides = info.get('strides')
+            if strides:
+                require(len(info['shape']) == len(strides) == 1 and type(strides[0]) is int
+                        and strides[0] > 0 and all(x % strides[0] == 0 for x in physical),
+                        'guarded stride needs an exact positive rank-one mapping')
+                physical = [x // strides[0] for x in physical]
+            values.extend(physical)
         require(all(0 <= x < math.prod(info['shape']) for x in values),
                 'active guarded member index exceeds its view')
         return info, tuple(values)
@@ -163,8 +179,14 @@ def capture(parsed, context, registry):
         require(qual_type(node) in {'float', 'const float'}, 'guarded expression must be f32')
         if node['kind'] == 'ArraySubscriptExpr':
             info, indices = access(node, 'input')
-            axes = cuda.member_axes(indices, tuple(info['shape']), targets, shape, allow_transpose=True)
+            axes = cuda.member_axes(indices, tuple(info['shape']), targets, shape,
+                                    allow_transpose=info['mode'] == 'input')
             return {'op': 'read', 'slot': info['slot'], 'axes': axes}
+        if node['kind'] == 'DeclRefExpr':
+            binding = bindings.get(node.get('referencedDecl', {}).get('id'))
+            require(binding is not None and binding.get('kind') == 'scalar'
+                    and binding['mode'] == 'input', 'unknown guarded scalar expression')
+            return {'op': 'scalar', 'slot': binding['slot']}
         if node['kind'] == 'FloatingLiteral':
             number = float(node['value'])
             require(math.isfinite(number), 'guarded literal must be finite')
@@ -181,8 +203,15 @@ def capture(parsed, context, registry):
         return {'op': rule['intent'], 'spelling': rule['spelling'],
                 'args': [expression(term) for term in children(node)]}
 
-    return {'parameters': abi, 'shape': shape, 'store': target['slot'],
-            'expression': expression(first_value)}
+    result = expression(first_value)
+    branch_body = children(statements[-1])[1]
+    update = children(branch_body)[0] if branch_body['kind'] == 'CompoundStmt' else branch_body
+    if update['kind'] == 'CompoundAssignOperator':
+        require(target['mode'] == 'inout', 'compound assignment requires inout storage')
+        old = expression(first_dest)
+        rule = registry.binary[update['opcode'][:-1]]
+        result = {'op': rule['intent'], 'spelling': rule['spelling'], 'args': [old, result]}
+    return {'parameters': abi, 'shape': shape, 'store': target['slot'], 'expression': result}
 
 
 def register(registry):

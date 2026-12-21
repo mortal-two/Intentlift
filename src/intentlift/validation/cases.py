@@ -82,15 +82,11 @@ def describe_source(source, metadata, base, tilelang_root):
     require(isinstance(parameter_list, dict) and isinstance(parameter_list.get('parameters'), list),
             'contract requires a CUDA parameter list', 'source_contract_invalid')
     abi = parameter_list['parameters']
-    require(all(isinstance(p, dict) and isinstance(p.get('dtype'), str) and p['dtype'] in STORAGE_DTYPES
-                and p.get('kind') == 'pointer' and isinstance(p.get('shape'), list) and 1 <= len(p['shape']) <= 4
-                and all(type(dim) is int and dim > 0 for dim in p['shape'])
-                and p.get('mode') in ('input', 'output', 'inout') for p in abi),
-            'CUDA validation requires static pointer views of rank at most four and a supported dtype',
-            'bench_unsupported')
+    from .abi import validate_parameters
+    validate_parameters(abi, explicit)
     require(all(type(p.get('position')) is int and p['position'] == i for i, p in enumerate(abi)),
             'parameter positions must be contiguous', 'source_contract_invalid')
-    require(any(p['mode'] != 'input' for p in abi), 'no observable outputs', 'source_contract_invalid')
+    require(any(p['kind'] == 'pointer' and p['mode'] != 'input' for p in abi), 'no observable outputs', 'source_contract_invalid')
     for parameter in abi:
         if 'input_range' not in parameter:
             continue
@@ -115,10 +111,14 @@ def describe_source(source, metadata, base, tilelang_root):
     axes = {f'{prefix}.{axis}' for prefix in ('blockIdx', 'threadIdx') for axis in 'xyz'}
     require(isinstance(launch, dict) and launch.keys() <= axes and
             all(type(v) is int and v > 0 or isinstance(v, str) and re.fullmatch('[0-9]+', v) and int(v) > 0
+                or explicit and isinstance(v, str) and re.fullmatch(r'[A-Za-z_]\w*', v)
                 for v in launch.values()),
             'CUDA launch dimensions must be positive integers on known axes', 'source_contract_invalid')
-    grid = [int(launch.get('blockIdx.' + axis, 1)) for axis in 'xyz']
-    block = [int(launch.get('threadIdx.' + axis, 1)) for axis in 'xyz']
+    def dimensions(prefix):
+        values = [launch.get(prefix + '.' + axis, 1) for axis in 'xyz']
+        return [int(v) if str(v).isdigit() else v for v in values]
+
+    grid, block = dimensions('blockIdx'), dimensions('threadIdx')
     shared, shared_basis = shared_memory(metadata, digest, cuda_bytes)
     paths = metadata.get('include_dirs', []) if explicit else []
     require(isinstance(paths, list) and all(isinstance(p, str) and p for p in paths),

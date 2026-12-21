@@ -10,7 +10,7 @@ from .math_ops import MATH_OPERATIONS, call_location, check_math_call
 
 TYPES = {'f16': '__half', 'bf16': '__nv_bfloat16', 'f32': 'float', 'f64': 'double',
          'i8': 'int8_t', 'u8': 'uint8_t', 'i16': 'int16_t', 'i32': 'int',
-         'i64': 'int64_t', 'index': 'int', 'bool': 'bool'}
+         'i64': 'int64_t', 'u64': 'uint64_t', 'index': 'int', 'bool': 'bool'}
 UNSIGNED_TYPES = {'i32': 'unsigned', 'i64': 'uint64_t'}
 BINARY = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/',
           ast.BitAnd: '&', ast.BitOr: '|', ast.BitXor: '^'}
@@ -35,7 +35,8 @@ class OrderedKernel:
         self.views = views
         self.cpu = cpu
         self.coordinates = []
-        self.values = {}
+        self.values = {name: (f"p{p['position']}", p['dtype'], None)
+                       for name, p in views.items() if p.get('kind') == 'scalar'}
         self.written = set()
         self.parallel_owners = ()
         self.parallel_owner_rank = 0
@@ -149,7 +150,7 @@ class OrderedKernel:
         independent = len(self.coordinates) != self.sequential_owner_rank
         complete = not self.serial_depth and names == self.coordinates and name not in self.written
         offset = '0'
-        for index, extent in zip(indices, view['shape']):
+        for axis, (index, extent) in enumerate(zip(indices, view['shape'])):
             checked = self.index(index)
             if checked is None:
                 raise LiftError('bench_unsupported', 'ordered access requires a proven index',
@@ -160,7 +161,10 @@ class OrderedKernel:
             require(0 <= lo <= hi < extent,
                     'ordered member coordinate is outside the view extent', 'generated_program_invalid')
             complete &= lo == 0 and hi + 1 == extent
-            offset = f'(({offset}) * {extent} + {code})'
+            if 'strides' in view:
+                offset = f"({offset} + ({code}) * {view['strides'][axis]}LL)"
+            else:
+                offset = f'(({offset}) * {extent} + {code})'
         if store and independent and not complete:
             require(view['mode'] == 'inout' and len(self.coordinates) == self.parallel_owner_rank,
                     'output must be written once at the complete parallel coordinate',
@@ -397,7 +401,7 @@ class OrderedKernel:
             targets, bounds = loop.target.elts, extent.elts
         else:
             targets, bounds = [loop.target], [extent]
-        require(len(self.coordinates) + len(targets) <= 4,
+        require(len(self.coordinates) + len(targets) <= 32,
                 'unsupported ordered execution domain', 'bench_unsupported')
         extents = []
         for target, extent in zip(targets, bounds):
@@ -525,7 +529,7 @@ class OrderedKernel:
                                 diagnostic_code='ordered_parallel_owner', line=body[0].lineno,
                                 parallel_lines=[loop.lineno for loop in body], owner_extent=unit_extent)
         size = math.prod(extents)
-        require(0 < len(extents) <= 4 and 0 < size < (1 << 30),
+        require(0 < len(extents) <= 32 and 0 < size < (1 << 30),
                 'unsupported ordered execution domain', 'bench_unsupported')
         if size == 1:
             self.sequential_owner_rank = len(extents)
@@ -545,7 +549,15 @@ class OrderedKernel:
                     owner_coordinates=list(self.parallel_owners), unproven_coordinates=unproven)
         require(self.written == {name for name, view in self.views.items() if view['mode'] != 'input'},
                 'ordered program must write all observable views', 'generated_program_invalid')
-        params = ', '.join(f"{TYPES[view['dtype']]} *p{view['position']}" for view in self.views.values())
+        arguments = []
+        for p in self.views.values():
+            name = f"p{p['position']}"
+            if self.cpu and p['kind'] == 'scalar' and p['dtype'] == 'f16':
+                arguments.append(f'uint16_t bits_{name}')
+                self.lines.insert(0, f'    const __half {name} = __builtin_bit_cast(__half, bits_{name});')
+            else:
+                arguments.append(f"{TYPES[p['dtype']]} {'*' if p['kind'] == 'pointer' else ''}{name}")
+        params = ', '.join(arguments)
         if self.cpu:
             require(not any(self.op(node, 'bf16') for node in ast.walk(self.function)),
                     'native CPU backend does not implement bfloat16', 'bench_unsupported')

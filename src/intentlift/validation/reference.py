@@ -185,7 +185,7 @@ OPERATIONS = {
 # independent error limits even for operations that often agree exactly.
 EXACT = {'abs', 'cast_i32', 'clamp', 'concat_axis1', 'copy', 'max', 'min', 'neg', 'relu',
          'relu_gradient', 'row_max', 'select', 'topk_masked', 'transpose', 'upsample_nearest'}
-INTEGER_DTYPES = {'i8': np.int8, 'u8': np.uint8, 'i16': np.int16, 'i32': np.int32, 'i64': np.int64}
+INTEGER_DTYPES = {'i8': np.int8, 'u8': np.uint8, 'i16': np.int16, 'i32': np.int32, 'i64': np.int64, 'u64': np.uint64}
 FLOAT_DTYPES = {'f16': np.float16, 'bf16': bfloat16, 'f32': np.float32, 'f64': np.float64}
 STORAGE_DTYPES = {**FLOAT_DTYPES, **INTEGER_DTYPES, 'bool': np.bool_}
 SNAPSHOTS = Path(__file__).with_name('reference_snapshots.json')

@@ -2,12 +2,16 @@
 from . import cuda
 from . import _indexed_atomics
 from . import _static_atomic_members
+from . import _symbolic_tail
+from . import _algebraic_tail
 
 
 def capture(parsed, context, registry):
     result = registry.first_applicable([
         (_static_atomic_members.capture, (parsed, context, registry)),
         (_indexed_atomics.capture, (parsed, context, registry)),
+        (_algebraic_tail.capture, (parsed, context, registry)),
+        (_symbolic_tail.capture, (parsed, context, registry)),
     ])
     if result is not None:
         return result

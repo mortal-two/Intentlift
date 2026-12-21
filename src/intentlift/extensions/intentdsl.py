@@ -49,8 +49,12 @@ def scan_statements(out, member, source, coordinates, axis, width):
 
 def emit(program, context, registry):
     directions = {"input": "In", "output": "Out", "inout": "InOut"}
-    annotations = [f"arg{i}: I.{directions[p['mode']]}[I.{p['dtype']}, {tuple(p['shape'])}]"
-                   for i, p in enumerate(program["parameters"])]
+    annotations = []
+    for i, p in enumerate(program["parameters"]):
+        if p.get("kind") == "scalar" or p.get("shape") == []:
+            annotations.append(f"arg{i}: I.{p['dtype']}")
+        else:
+            annotations.append(f"arg{i}: I.{directions[p['mode']]}[I.{p['dtype']}, {tuple(p['shape'])}]")
     rank = len(program["shape"])
     expression = program["expression"]
     if expression["op"] == "segmented_scan":
@@ -67,6 +71,8 @@ def emit(program, context, registry):
         if op == "read":
             coordinates = ", ".join(indices[axis] for axis in node["axes"])
             return f"arg{node['slot']}[{coordinates}]"
+        if op == "scalar":
+            return f"arg{node['slot']}"
         if op == "literal":
             return f"I.f32({node['value']!r})"
         if op == "cast":

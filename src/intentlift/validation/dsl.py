@@ -171,6 +171,12 @@ def lower(source, contract, scalar=False, cpu=False):
     directions = {'input': 'In', 'output': 'Out', 'inout': 'InOut'}
     for i, (arg, parameter) in enumerate(zip(fn.args.args, contract['parameters'])):
         ann = arg.annotation
+        if parameter['kind'] == 'scalar':
+            require(parameter['dtype'] in ('i32', 'f32', 'u64', 'f16', 'bf16')
+                    and attr(ann, namespace, parameter['dtype']),
+                    'expected a native IntentDSL scalar annotation', 'generated_program_invalid', slot=i)
+            names[arg.arg] = i
+            continue
         require(isinstance(ann, ast.Subscript) and attr(ann.value, namespace)
                 and isinstance(ann.slice, ast.Tuple) and len(ann.slice.elts) == 2,
                 'unsupported DSL type annotation', 'bench_unsupported')
@@ -182,13 +188,17 @@ def lower(source, contract, scalar=False, cpu=False):
         try:
             dims = ast.literal_eval(shape)
         except (ValueError, TypeError) as exc:
-            raise LiftError('bench_unsupported', 'symbolic DSL shape not implemented in initial executor') from exc
-        require(type(dims) is tuple and all(type(dim) is int for dim in dims)
-                and list(dims) == parameter['shape'], 'DSL shape differs from fixed CUDA contract', 'generated_program_invalid')
+            raise LiftError('generated_program_invalid', 'expected literal dimensions or quoted symbols') from exc
+        require(type(dims) is tuple and all(type(dim) in (int, str) for dim in dims)
+                and list(dims) == parameter.get('declared_shape', parameter['shape']),
+                'DSL shape differs from declared CUDA view', 'generated_program_invalid')
         names[arg.arg] = i
         modes[arg.arg] = parameter['mode']
-        shapes.append(dims)
+        shapes.append(tuple(parameter['shape']))
+    native_layout = any(p['kind'] == 'scalar' or 'strides' in p for p in contract['parameters'])
+    require(not native_layout or scalar or cpu, 'explicit ABI uses native lowering', 'bench_unsupported')
     if any(atomic_name(node, namespace) for node in ast.walk(fn)):
+        require(not native_layout, 'indexed atomics require dense pointer arguments', 'bench_unsupported')
         require(scalar or cpu, 'indexed atomics use the native executor', 'bench_unsupported')
         views = {name: contract['parameters'][i] for name, i in names.items()}
         return IndexedAtomics(fn, namespace, views, cpu).lower()
@@ -324,7 +334,7 @@ class DslProgram:
             path = Path(work) / 'dsl_ordered.cu'
             path.write_text(native)
             request = {'source': str(path), 'source_sha256': hashlib.sha256(native.encode()).hexdigest(),
-                       'include_dirs': [], 'entry': 'execute', 'grid': grid, 'block': block, 'shared_mem': 0}
+                       'include_dirs': [], 'entry': 'execute', 'parameters': contract['parameters'], 'grid': grid, 'block': block, 'shared_mem': 0}
             self.cuda = CudaProgram(request, nvcc, work, name='dsl_ordered')
             return
         path = Path(work) / 'dsl_cutile.py'

@@ -4,6 +4,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from .abi import argument_type, argument_value
 from .dsl import lower
 from .errors import require
 
@@ -40,11 +41,12 @@ class CpuProgram:
                 'native CPU compilation failed: ' + completed.stderr[-1500:], 'environment_failure')
         self.library = ctypes.CDLL(str(library))
         self.execute = self.library.execute
-        self.execute.argtypes = [ctypes.c_void_p] * len(contract['parameters'])
+        self.parameters = contract['parameters']
+        self.execute.argtypes = [argument_type(p) for p in self.parameters]
         self.execute.restype = None
 
     def run(self, arguments):
-        self.execute(*(tensor.data_ptr() for tensor in arguments))
+        self.execute(*(argument_value(a, p) for a, p in zip(arguments, self.parameters)))
 
     def close(self):
         self.execute = None
