@@ -43,20 +43,28 @@ def f32_literal(node):
     return repr(value)
 
 
-def strict_kernel(node, namespace):
+def kernel_math_options(node, namespace):
+    defaults = {'numerics': 'source', 'fast_math': False, 'denormal_fp_math': 'ieee'}
     if attr(node, namespace, 'kernel'):
-        return True
-    if not isinstance(node, ast.Call) or not attr(node.func, namespace, 'kernel') or node.args:
-        return False
-    flags = {'numerics': 'source', 'fast_math': False, 'denormal_fp_math': 'ieee'}
-    seen = set()
+        return defaults
+    require(isinstance(node, ast.Call) and attr(node.func, namespace, 'kernel') and not node.args,
+            'expected an IntentDSL kernel decorator', 'generated_program_invalid')
+    options = {}
     for keyword in node.keywords:
-        if (keyword.arg not in flags or keyword.arg in seen or not isinstance(keyword.value, ast.Constant)
-                or type(keyword.value.value) is not type(flags[keyword.arg])
-                or keyword.value.value != flags[keyword.arg]):
-            return False
-        seen.add(keyword.arg)
-    return True
+        require(keyword.arg in defaults and keyword.arg not in options
+                and isinstance(keyword.value, ast.Constant)
+                and type(keyword.value.value) is type(defaults[keyword.arg]),
+                'invalid IntentDSL kernel option', 'generated_program_invalid')
+        options[keyword.arg] = keyword.value.value
+    if options.get('fast_math'):
+        defaults['denormal_fp_math'] = 'preserve-sign'
+    defaults.update(options)
+    modes = defaults['denormal_fp_math'].split(',')
+    require(defaults['numerics'] in ('source', 'relaxed_normalization')
+            and len(modes) <= 2
+            and all(mode in ('ieee', 'preserve-sign', 'positive-zero', 'dynamic') for mode in modes),
+            'invalid IntentDSL numeric policy', 'generated_program_invalid')
+    return defaults
 
 
 def single_assignment(node):
@@ -161,8 +169,10 @@ def lower(source, contract, scalar=False, cpu=False):
     namespace = module.body[0].names[0].asname or 'intentdsl'
     fn = module.body[1]
     require(isinstance(fn, ast.FunctionDef), 'expected DSL kernel definition', 'generated_program_invalid')
-    require(len(fn.decorator_list) == 1 and strict_kernel(fn.decorator_list[0], namespace),
-            'executor requires source numerics without fast math or flush to zero', 'bench_unsupported')
+    require(len(fn.decorator_list) == 1, 'expected one IntentDSL kernel decorator', 'generated_program_invalid')
+    math_options = kernel_math_options(fn.decorator_list[0], namespace)
+    use_native_math = math_options != {'numerics': 'source', 'fast_math': False, 'denormal_fp_math': 'ieee'}
+    require(not use_native_math or scalar or cpu, 'numeric policy uses native lowering', 'bench_unsupported')
     require(not fn.args.posonlyargs and not fn.args.kwonlyargs and not fn.args.defaults
             and fn.args.vararg is None and fn.args.kwarg is None and fn.returns is None,
             'unsupported DSL signature', 'bench_unsupported')
@@ -204,7 +214,8 @@ def lower(source, contract, scalar=False, cpu=False):
         return IndexedAtomics(fn, namespace, views, cpu).lower()
     if scalar or cpu:
         views = {name: contract['parameters'][i] for name, i in names.items()}
-        return OrderedKernel(namespace, fn, views, cpu=cpu).lower()
+        return OrderedKernel(namespace, fn, views, cpu=cpu,
+                             denormal=math_options['denormal_fp_math']).lower()
     outputs = [i for i, p in enumerate(contract['parameters']) if p['mode'] != 'input']
     require(len(outputs) == 1, 'executor requires one observable view', 'bench_unsupported')
     destination = outputs[0]

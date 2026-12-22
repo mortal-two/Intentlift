@@ -22,12 +22,18 @@ def lanes(t):
     m=re.fullmatch(r'float\[(\d+)\]',t)
     return int(m[1]) if m else 0
 
-def capture_f32(parsed,context,registry):
+def capture_f32(parsed,context,registry,raw=False):
     c=parsed['contract'];abi=c['parameters'];fn=parsed['function']
     ps=[p for p in children(fn) if p.get('kind')=='ParmVarDecl']
     outs=[i for i,a in enumerate(abi) if a['mode'] in {'output','inout'}]
-    if (not abi or len(ps)!=len(abi) or len(outs)!=1 or any(a['dtype']!='f32' or a['mode'] not in {'input','output','inout'} for a in abi)):return None
+    if not abi or len(ps)!=len(abi) or not outs:return None
+    if not raw and (len(outs)!=1 or any(a['dtype']!='f32' for a in abi)):return None
     for p,a in zip(ps,abi):
+        if raw and a.get('kind')=='scalar':
+            r=a.get('input_range')
+            if not (ty(p)=='int' and a['dtype']=='i32' and a['mode']=='input' and a['shape']==[] and r and r[0]==r[1] and -(1<<31)<=r[0]<1<<31):return None
+            continue
+        if a['dtype']!='f32':return None
         if (ty(p)!='float *' or p.get('name')!=a['name'] or a['mode'] in {'output','inout'} and (qual_type(p) or '').startswith('const ') or not 1<=len(a['shape'])<=4 or any(type(z) is not int or z<=0 for z in a['shape'])):return None
     body=next((x for x in children(fn) if x.get('kind')=='CompoundStmt'),None)
     # Finite interpretation also applies to straight-line and guarded bodies.
@@ -55,7 +61,8 @@ def capture_f32(parsed,context,registry):
         pass
     def run(bc,tc):
         env={key:ptr('parameter',key,0,'float *') for key in ids};memory={};counter=[0]
-        parameters={key:ptr('global',slot,0,'float') for key,slot in ids.items()}
+        parameters={key:(abi[slot]['input_range'][0] if abi[slot].get('kind')=='scalar' else ptr('global',slot,0,'float')) for key,slot in ids.items()}
+        latest={}
         dynamic_depth=[0];call_stack=[]
         launch={'blockIdx':bc,'threadIdx':tc,'blockDim':tuple(block),'gridDim':tuple(grid)}
         def allocate(t,vs):
@@ -96,9 +103,10 @@ def capture_f32(parsed,context,registry):
                 need(abi[key]['mode'] in {'input','inout'} and 0<=off and off+w<=math.prod(abi[key]['shape']),'global read effect or bounds',slot=key,address=off,lanes=w)
                 if abi[key]['mode']=='inout':
                     for address in range(off,off+w):
-                        need(address not in writes,'InOut read must precede its unique store',address=address)
-                        readers.setdefault(address,set()).add((bc,tc))
-                vs=[node('read',key,off+i) for i in range(w)]
+                        marker=(key,address) if raw else address
+                        need(marker not in writes or raw and owners[marker]==(bc,tc),'InOut read must have its unique CUDA owner',address=address)
+                        readers.setdefault(marker,set()).add((bc,tc))
+                vs=[latest[(key,off+i)] if raw and (key,off+i) in latest else node('read',key,off+i) for i in range(w)]
             else:
                 need(key in memory and 0<=off and off+w<=len(memory[key]),'private read bounds',address=off,lanes=w);vs=memory[key][off:off+w]
                 need(all(v is not None for v in vs),'uninitialized private component',address=off)
@@ -116,9 +124,10 @@ def capture_f32(parsed,context,registry):
             if space=='local':
                 need(key in memory and 0<=off and off+w<=len(memory[key]),'private write bounds',address=off);memory[key][off:off+w]=vs
             else:
-                need(key==out and 0<=off and off+w<=n and all(isv(z) for z in vs),'global store effect/type/bounds',slot=key,address=off)
+                need((key in outs if raw else key==out) and 0<=off and off+w<=math.prod(abi[key]['shape']) and all(isv(z) for z in vs),'global store effect/type/bounds',slot=key,address=off)
                 for i,z in enumerate(vs):
-                    need(off+i not in writes,'multiple global store owners',address=off+i,block=bc,thread=tc);writes[off+i]=z[1];owners[off+i]=(bc,tc)
+                    marker=(key,off+i) if raw else off+i
+                    need(marker not in writes,'multiple global store owners',address=off+i,block=bc,thread=tc);writes[marker]=z[1];owners[marker]=(bc,tc);latest[(key,off+i)]=z
         def value(x):
             k=x.get('kind');cs=children(x);t=ty(x)
             if k in {'ParenExpr','ExprWithCleanups','MaterializeTemporaryExpr','CXXBindTemporaryExpr','ConstantExpr'}:
@@ -130,6 +139,15 @@ def capture_f32(parsed,context,registry):
                 v=value(cs[0])
                 if ck in {'NoOp','LValueToRValue'}:
                     need(t==s,'non-equivalent wrapper conversion',cast_kind=ck,source_type=s,result_type=t);return v
+                if ck=='PointerToBoolean':
+                    need(t=='bool' and s.endswith(' *') and isp(v)
+                         and v[1]=='global' and v[2] in range(len(abi))
+                         and abi[v[2]].get('kind')!='scalar',
+                         'pointer truth requires a non-null ABI view')
+                    return True
+                if ck=='IntegralToBoolean':
+                    need(t=='bool' and s in {'int','unsigned int','unsigned long','bool'} and type(v) in {int,bool},'unsupported integral predicate conversion',source_type=s,result_type=t)
+                    return v != 0
                 if ck=='IntegralToFloating':
                     need(t=='float' and s in {'int','unsigned int','unsigned long'} and type(v) is int and abs(v)<=2**24,'unsupported exact integer to f32 conversion',source_type=s,result_type=t)
                     return node('literal',float(v))
@@ -219,8 +237,12 @@ def capture_f32(parsed,context,registry):
                         m=node('math2','maximum_num',a[1],b[1])
                         return node('neg',m[1])
                     return node('math2','maximum_num',vs[0][1],vs[1][1])
-                if name in {'rsqrtf','expf','cosf','sinf'}:
-                    need(sig=='float (float)' and t=='float' and len(args)==1 and ty(args[0])=='float','unsupported math signature',signature=sig);a=value(args[0]);need(isv(a),'math argument must be f32');return node('math',{'rsqrtf':'rsqrt','expf':'exp','cosf':'cos','sinf':'sin'}[name],a[1])
+                if name=='powf':
+                    need(sig=='float (float, float)' and t=='float' and len(args)==2 and all(ty(a)=='float' for a in args),'unsupported power signature')
+                    vs=[value(a) for a in args];need(all(isv(a) for a in vs),'power operands must be f32')
+                    return node('math2','pow',vs[0][1],vs[1][1])
+                if name in {'rsqrtf','sqrtf','expf','cosf','sinf'}:
+                    need(sig=='float (float)' and t=='float' and len(args)==1 and ty(args[0])=='float','unsupported math signature',signature=sig);a=value(args[0]);need(isv(a),'math argument must be f32');return node('math',{'rsqrtf':'rsqrt','sqrtf':'sqrt','expf':'exp','cosf':'cos','sinf':'sin'}[name],a[1])
                 if name=='logf':
                     need(sig=='float (float)' and t=='float' and len(args)==1 and ty(args[0])=='float' and d.get('id') not in parsed.get('device_functions',{}),'unsupported f32 logarithm signature',signature=sig)
                     a=value(args[0]);need(isv(a),'logarithm argument must be f32')
@@ -356,6 +378,14 @@ def capture_f32(parsed,context,registry):
             pass
     for bc in itertools.product(*(range(z) for z in grid)):
         for tc in itertools.product(*(range(z) for z in block)):run(bc,tc)
+    if raw:
+        need(len(nodes)<=8192,'private effect DAG budget')
+        for slot in outs:
+            if abi[slot]['mode']=='output':
+                need(sorted(address for s,address in writes if s==slot)==list(range(math.prod(abi[slot]['shape']))),'Out must be completely written',slot=slot)
+        for marker,rs in readers.items():
+            need(marker not in owners or rs=={owners[marker]},'InOut read and write require same CUDA owner',address=marker)
+        return {'parameters':abi,'shape':shape,'store':out,'expression':{'op':'private_effect_dag','nodes':nodes,'writes':list(writes.items())}}
     need(sorted(writes)==list(range(n)),'global writes must cover every output once',expected=n,actual=len(writes))
     for address,rs in readers.items():
         need(rs=={owners[address]},'InOut read and write require the same CUDA owner',address=address)

@@ -1,6 +1,6 @@
 # 项目进度
 
-最近更新于 2026-12-21。本文件汇总 Intentlift、lift-bench 和 CompilerInfra-lift 各领域的最新状态。每次在对应章节更新范围、最新验证结果和待解决事项，保留其他领域仍有效的结论。
+最近更新于 2026-12-22。本文件汇总 Intentlift、lift-bench 和 CompilerInfra-lift 各领域的最新状态。每次在对应章节更新范围、最新验证结果和待解决事项，保留其他领域仍有效的结论。
 
 ## 项目结构
 
@@ -23,7 +23,7 @@
 | 公开 CUDA 源码 | 固定收录 BabelStream、CCCL、NVIDIA CUDA Samples、CUTLASS、FlashInfer、HeCBench 和 RAJAPerf。索引识别 8,012 个定义位置、7,913 段不同定义文本，包含模板、库内部入口、生成源码和测试。 |
 | 公开 CUDA 可运行输入 | 160 份纳入判定的固定 ABI 输入。线程迁移、CUB 块级扫描、Marching MinMax 分别完成双验 4/4、5/5、1/1。另有 1 份输入源码因 `__ballot_sync` 掩码违反 CUDA 执行约束，单独归入输入源码错误区，不计入通过或未通过。Marching MinMax 首次内置通过由 Agent 扩充编译能力，Bench 同步有序标量转换后完成双验。 |
 
-lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 161 个输入的 CUDA 源码和元数据摘要。212 个输入合同使用同一公开入口。公开输入的上游版本和许可证随 Bench 发布。覆盖度按原始 CUDA 写法验证。转译按可观察行为与数值合同验收，编译器可将 CUDA 专有实现改写成等价的既有 IntentDSL 操作组合。
+lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 161 个、`atomics` 2 个和 `darknet` 30 个输入，共 244 份 CUDA 合同，使用同一公开入口。公开输入的上游版本和许可证随 Bench 发布。覆盖度按原始 CUDA 写法验证。转译按可观察行为与数值合同验收，编译器可将 CUDA 专有实现改写成等价的既有 IntentDSL 操作组合。
 
 ## 编译器能力
 
@@ -40,9 +40,10 @@ lift-bench 随包提供 `core` 37 个、`types` 14 个、`public` 161 个输入�
 
 ## 内置检验与 Bench 回归
 
-- Bench 登记 214 个 CUDA 合同，使用 `--case`、`--suite`、`--all` 或 `--contract` 通过 Intentlift 公开入口运行。Intentlift 独立负责原始 CUDA、生成 DSL、参考和数值判定。批次保留每组结果、CUDA 与 DSL 各自的数值结论、Agent 会话及编译器与 DSL 摘要。
-- 213 例通过、0 例未通过，另有 1 例输入源码错误单独记录且不计入通过或未通过。历史可判定基线为 202/210，其中 12 例调用 Agent 后通过。上次遇到 HTTP 429 的用例及后续 4 例已重新运行，合计 23/23 组条件通过，均未调用 Agent。最新组件分派用同一份编译扩展复跑 14 例，70/70 组条件通过，均未调用 Agent。
+- Bench 登记 244 个 CUDA 合同，使用 `--case`、`--suite`、`--all` 或 `--contract` 通过 Intentlift 公开入口运行。Intentlift 独立负责原始 CUDA、生成 DSL、参考和数值判定。批次保留每组结果、CUDA 与 DSL 各自的数值结论、Agent 会话及编译器与 DSL 摘要。
+- 累计 243 例通过、0 例未通过、1 例输入源码错误。Darknet 第二批 15 例均有通过记录。deinter 由 Agent 扩充通用多输出分派后，首次 CUDA 通过 4/4，同一 DSL 经 CPU 复验通过 4/4。正式编译器复跑 deinter、inter 和 weighted_delta 共 12/12，均未调用 Agent。
 - 显式 NPZ 合同支持按值输入、符号形状、正元素步长、非负偏移及 InOut 保护掩码。每组条件绑定实参，检查同名维度、可用的 CUDA 参数槽宽和视图间隙。负步长、共享底层存储和可能重叠的布局尚未支持。已验证过无 Bench 安装的独立 wheel 和公开 `validate` 入口。
+- 有序执行器接入整数整除与余数、显式 index 转换、受保护 gather 和 InOut 单条条件写入、整轴切片、行初始化与归约、fold、符号多维视图、浮点近似及 FTZ 参数、CPU BF16。用现有 CUDA 合同分别验证行求和和 fold 各 5/5、动态三维行写回 4/4、掩码读写 4/4、fdiv 5/5、FP16 行转换与归约 6/6、BF16 加法 6/6。CUDA 与 CPU 各通过 35/35 组。补充检查 gather 无效分支、条件写入未命中和 FTZ 正负零。近似请求走高精度参考实现。
 - 目录外 ABI 专项不计入 Bench。动态逐元素地址优先按符号多项式与整数区间分析，检查线程映射、守卫覆盖、整数溢出和实际步长。当前支持固定启动、有界非负 i32、正步长一维 FP32 视图。超出该范围仍可尝试预算内的完整枚举。Darknet `scal_kernel` 的大范围合同首次通过调用 Agent。正式扩展复跑该例和 NVIDIA `vectorAdd`，长度 1、37、259、512、1,000,000，前者步长范围 1–2048。两例 DSL 的 CUDA 和 CPU 路径各 5/5，均未调用 Agent。二维视图 `vectorAdd` 回退复核 CUDA 4/4，未调用 Agent。编译层拒绝可能溢出、启动覆盖不足、步长不符的合同，但最终错误摘要仍可能显示后续组件的类型诊断。
 - 当前使用 dtype 默认容差、参考 RMS 缩放和可选双参考误差判定。整数、布尔、明确的精确合同和内存边界做硬检查。移除旧的算子舍入预算。FlashAttention 单 tile 在本轮通过 6/6，因果两 tile 通过 5/5。
 - 验证执行器支持 FP64 基本运算、FP32 与 FP64 转换、FP64/i64 和 FP32/i32 等位宽重解释、i16 与布尔视图。显式 FMA 使用单次舍入，`I.pow`、`I.isnan`、`I.isfinite` 有运行时绑定。HeCBench Langevin 显式 FMA 由 Agent 扩充后通过 4/4，独立执行器的 CUDA、原生 CPU 路径也各通过 4/4。

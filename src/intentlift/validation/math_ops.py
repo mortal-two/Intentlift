@@ -52,7 +52,7 @@ def call_location(node):
     }
 
 
-def check_math_call(operation, node, error):
+def check_math_call(operation, node, error, *, native=False):
     details = call_location(node)
     if len(node.args) != operation.arity:
         raise error('generated_program_invalid',
@@ -64,6 +64,7 @@ def check_math_call(operation, node, error):
             raise error('generated_program_invalid',
                         f"{details['callee']} requires supported boolean math flags", **details)
         flags[keyword.arg] = keyword.value.value
-    if any(flags.values()):
+    if not native and any(flags.values()):
         raise error('bench_unsupported',
                     f"{details['callee']} requests approximate or flush-to-zero execution", **details)
+    return flags

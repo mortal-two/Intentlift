@@ -440,16 +440,22 @@ def capture(parsed, context, registry):
     bindings = {}
     for i, (p, info) in enumerate(zip(parameters, abi)):
         ty = qual_type(p).replace("__restrict", "").strip()
-        pointer_types = {"float *": "f32", "half_t *": "f16", "cutlass::half_t *": "f16", "int *": "i32"}
-        require(pointer_types.get(ty.removeprefix("const ")) == info["dtype"],
-                "CUDA pointer type differs from supported storage type", dtype=info["dtype"])
-        require(len(info["shape"]) in ({1, 2, 3, 4} if scan else {1, 2})
-                and all(type(dim) is int and dim > 0 for dim in info["shape"]),
-                "capture requires positive static rank-one or rank-two views")
         require(info["name"] == p["name"], "CUDA parameter order/name mismatch", "input_invalid")
         require(info["mode"] in {"input", "output", "inout"}, "unsupported ABI effect")
-        require(not (ty.startswith("const ") and info["mode"] != "input"), "const parameter cannot be output", "input_invalid")
-        require(info["dtype"] != "f16" or info["mode"] == "input", "binary16 support requires read-only views")
+        if info.get("kind") == "scalar":
+            scalar_types = {"int": "i32", "float": "f32"}
+            require(info["shape"] == [] and info["mode"] == "input"
+                    and scalar_types.get(ty) == info["dtype"],
+                    "CUDA scalar type differs from supported ABI type", dtype=info["dtype"])
+        else:
+            pointer_types = {"float *": "f32", "half_t *": "f16", "cutlass::half_t *": "f16", "int *": "i32"}
+            require(pointer_types.get(ty.removeprefix("const ")) == info["dtype"],
+                    "CUDA pointer type differs from supported storage type", dtype=info["dtype"])
+            require(len(info["shape"]) in ({1, 2, 3, 4} if scan else {1, 2})
+                    and all(type(dim) is int and dim > 0 for dim in info["shape"]),
+                    "capture requires positive static rank-one or rank-two views")
+            require(not (ty.startswith("const ") and info["mode"] != "input"), "const parameter cannot be output", "input_invalid")
+            require(info["dtype"] != "f16" or info["mode"] == "input", "binary16 support requires read-only views")
         bindings[p["id"]] = {**info, "slot": i}
     outputs = [i for i, p in enumerate(abi) if p["mode"] != "input"]
     if scan:

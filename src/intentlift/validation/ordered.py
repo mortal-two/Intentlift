@@ -1,6 +1,7 @@
-"""Independent CUDA lowering for the scalar, ordered IntentDSL subset."""
+"""Independent native lowering of ordered IntentDSL scalars and whole-axis rows."""
 import ast
 import math
+from dataclasses import dataclass
 
 from ..core.dsl_output import dimension_expression, view_dimension
 from ..core.errors import LiftError
@@ -13,6 +14,7 @@ TYPES = {'f16': '__half', 'bf16': '__nv_bfloat16', 'f32': 'float', 'f64': 'doubl
          'i64': 'int64_t', 'u64': 'uint64_t', 'index': 'int', 'bool': 'bool'}
 UNSIGNED_TYPES = {'i32': 'unsigned', 'i64': 'uint64_t'}
 BINARY = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/',
+          ast.FloorDiv: '//', ast.Mod: '%',
           ast.BitAnd: '&', ast.BitOr: '|', ast.BitXor: '^'}
 NARROW_BINARY = {ast.Add: '__hadd', ast.Mult: '__hmul'}
 INDEX_OPS = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.FloorDiv: '/', ast.Mod: '%'}
@@ -25,17 +27,62 @@ NATIVE_CASTS = {('f32', 'f64'), ('f64', 'f32'), ('index', 'i32'), ('index', 'i64
                 ('i8', 'i32'), ('u8', 'i32'), ('index', 'f32'), ('i32', 'f32'), ('i64', 'f32')}
 CUDA_BITCASTS = {('f32', 'i32'): '__float_as_int', ('i32', 'f32'): '__int_as_float',
                  ('f64', 'i64'): '__double_as_longlong', ('i64', 'f64'): '__longlong_as_double'}
+INTEGER_LIMITS = {'index': (INDEX_MIN, INDEX_MAX), 'i32': (INDEX_MIN, INDEX_MAX),
+                  'i64': (-(1 << 63), (1 << 63) - 1)}
 FLOAT_ARITHMETIC = {'f32', 'f64'}
 
 
+def signed_division_bounds(operation, lhs, rhs, minimum, **details):
+    lo, hi = lhs
+    divisor_lo, divisor_hi = rhs
+    require(not divisor_lo <= 0 <= divisor_hi and
+            (lo > minimum or not divisor_lo <= -1 <= divisor_hi),
+            'cannot exclude a zero divisor or signed division overflow',
+            'bench_unsupported', diagnostic_code='ordered_division_domain', **details)
+    if operation is ast.FloorDiv:
+        endpoints = [a // b for a in lhs for b in rhs]
+        return min(endpoints), max(endpoints)
+    magnitude = max(abs(divisor_lo), abs(divisor_hi)) - 1
+    return min(0, max(lo, -magnitude)), max(0, min(hi, magnitude))
+
+
+def signed_division_code(operation, lhs, rhs, dtype):
+    if operation is ast.Mod:
+        return f'(static_cast<{TYPES[dtype]}>({lhs}) % static_cast<{TYPES[dtype]}>({rhs}))'
+    return f'intentlift_floor_div<{TYPES[dtype]}>({lhs}, {rhs})'
+
+
+FLOOR_DIVISION = """template <typename T>
+{qualifier}static inline T intentlift_floor_div(T a, T b) {{
+    const T quotient = a / b;
+    const T remainder = a % b;
+    return quotient - (remainder != 0 && (remainder < 0) != (b < 0));
+}}
+"""
+
+
+@dataclass(frozen=True)
+class Row:
+    dtype: str
+    extent: int
+
+    @property
+    def native_type(self):
+        return f'IntentliftRow<{TYPES[self.dtype]}, {self.extent}>'
+
+
 class OrderedKernel:
-    def __init__(self, namespace, function, views, *, cpu=False):
+    def __init__(self, namespace, function, views, *, cpu=False, denormal="ieee"):
         self.namespace = namespace
         self.function = function
         self.views = views
         self.cpu = cpu
+        self.denormal = denormal
+        self.output_denormal, _, self.input_denormal = denormal.partition(',')
+        self.input_denormal = self.input_denormal or self.output_denormal
         self.coordinates = []
-        self.values = {name: (f"p{p['position']}", p['dtype'], None)
+        self.values = {name: (f"p{p['position']}", p['dtype'],
+                              tuple(p['input_range']) if p['dtype'] in INTEGER_LIMITS and 'input_range' in p else None)
                        for name, p in views.items() if p.get('kind') == 'scalar'}
         self.written = set()
         self.parallel_owners = ()
@@ -47,6 +94,11 @@ class OrderedKernel:
         self.serial_depth = 0
         self.sequential_owner_rank = None
         self.counter = 0
+        self.uses_floor_division = False
+        self.uses_rows = False
+        self.uses_flush = False
+        self.index_facts = {}
+        self.nonnegative_differences = set()
 
     def op(self, node, name):
         return (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
@@ -85,6 +137,17 @@ class OrderedKernel:
 
     def index(self, node):
         """An integer expression and its inclusive range under this launch."""
+        result = self.lower_index(node)
+        if result is None:
+            return None
+        key = ast.dump(node)
+        if key not in self.index_facts:
+            return result
+        code, (lo, hi) = result
+        floor, ceiling = self.index_facts[key]
+        return code, (max(lo, floor), min(hi, ceiling))
+
+    def lower_index(self, node):
         if isinstance(node, ast.Name):
             code, dtype, bounds = self.values.get(node.id, (None, None, None))
             if dtype == 'index':
@@ -112,6 +175,15 @@ class OrderedKernel:
             lhs, (a, b) = yes
             rhs, (c, d) = no
             return f'({condition} ? {lhs} : {rhs})', (min(a, c), max(b, d))
+        if isinstance(node, ast.Call) and self.op(node.func, 'cast') and len(node.args) == 2 \
+                and not node.keywords and self.op(node.args[1], 'index'):
+            code, dtype = self.expression(node.args[0])
+            if dtype in INTEGER_LIMITS:
+                bounds = self.integer_bounds(node.args[0], dtype)
+                require(INDEX_MIN <= bounds[0] <= bounds[1] <= INDEX_MAX,
+                        'index cast exceeds the supported signed range', 'bench_unsupported',
+                        **call_location(node))
+                return f'static_cast<int>({code})', bounds
         if not isinstance(node, ast.BinOp) or type(node.op) not in INDEX_OPS:
             return None
         left, right = self.index(node.left), self.index(node.right)
@@ -124,18 +196,69 @@ class OrderedKernel:
             bounds = a + c, b + d
         elif op is ast.Sub:
             bounds = a - d, b - c
+            if (ast.dump(node.left), ast.dump(node.right)) in self.nonnegative_differences:
+                bounds = max(0, bounds[0]), bounds[1]
         elif op is ast.Mult:
             products = (a * c, a * d, b * c, b * d)
             bounds = min(products), max(products)
         else:
-            require(a >= 0 and c > 0, 'integer divisor or dividend cannot be used safely',
-                    'generated_program_invalid')
-            bounds = (a // d, b // c) if op is ast.FloorDiv else (0, min(b, d - 1))
-        require(-(1 << 31) <= bounds[0] <= bounds[1] < (1 << 31),
+            bounds = signed_division_bounds(op, (a, b), (c, d), INDEX_MIN,
+                                            operator=BINARY[op], line=node.lineno,
+                                            column=node.col_offset + 1)
+        require(INDEX_MIN <= bounds[0] <= bounds[1] <= INDEX_MAX,
                 'index expression exceeds signed 32-bit range', 'bench_unsupported')
+        if op in (ast.FloorDiv, ast.Mod):
+            self.uses_floor_division |= op is ast.FloorDiv
+            return signed_division_code(op, lhs, rhs, 'index'), bounds
         return f'({lhs} {INDEX_OPS[op]} {rhs})', bounds
 
-    def access(self, node, store=False):
+    def integer_bounds(self, node, dtype):
+        limits = INTEGER_LIMITS[dtype]
+        indexed = self.index(node)
+        if indexed is not None:
+            return indexed[1]
+        if isinstance(node, ast.Name):
+            return self.values[node.id][2] or limits
+        if isinstance(node, ast.Call) and self.op(node.func, 'i32'):
+            value = ast.literal_eval(node.args[0])
+            return value, value
+        if isinstance(node, ast.Call) and self.op(node.func, 'cast'):
+            operand = node.args[0]
+            try:
+                value = ast.literal_eval(operand)
+            except (ValueError, TypeError):
+                _, source = self.expression(operand)
+                if source in INTEGER_LIMITS:
+                    lo, hi = self.integer_bounds(operand, source)
+                    if limits[0] <= lo <= hi <= limits[1]:
+                        return lo, hi
+            else:
+                if type(value) is int:
+                    width = limits[1] - limits[0] + 1
+                    narrowed = (value - limits[0]) % width + limits[0]
+                    return narrowed, narrowed
+        if isinstance(node, ast.BinOp):
+            op = type(node.op)
+            a, b = self.integer_bounds(node.left, dtype)
+            c, d = self.integer_bounds(node.right, dtype)
+            if op is ast.Add:
+                bounds = a + c, b + d
+            elif op is ast.Sub:
+                bounds = a - d, b - c
+            elif op is ast.Mult:
+                products = a * c, a * d, b * c, b * d
+                bounds = min(products), max(products)
+            elif op in (ast.FloorDiv, ast.Mod):
+                bounds = signed_division_bounds(op, (a, b), (c, d), limits[0],
+                                                operator=BINARY[op], line=node.lineno,
+                                                column=node.col_offset + 1)
+            else:
+                return limits
+            if limits[0] <= bounds[0] <= bounds[1] <= limits[1]:
+                return bounds
+        return limits
+
+    def access(self, node, store=False, row_axis=None):
         require(isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
                 and node.value.id in self.views, 'ordered access must name a declared view', 'bench_unsupported')
         name = node.value.id
@@ -148,7 +271,8 @@ class OrderedKernel:
         require(len(indices) == len(view['shape']), 'ordered access rank mismatch', 'generated_program_invalid')
         names = [index.id if isinstance(index, ast.Name) else None for index in indices]
         independent = len(self.coordinates) != self.sequential_owner_rank
-        complete = not self.serial_depth and names == self.coordinates and name not in self.written
+        owner_names = names if row_axis is None else names[:row_axis] + names[row_axis + 1:]
+        complete = not self.serial_depth and owner_names == self.coordinates and name not in self.written
         offset = '0'
         for axis, (index, extent) in enumerate(zip(indices, view['shape'])):
             checked = self.index(index)
@@ -159,7 +283,9 @@ class OrderedKernel:
                                 line=index.lineno, column=index.col_offset + 1)
             code, (lo, hi) = checked
             require(0 <= lo <= hi < extent,
-                    'ordered member coordinate is outside the view extent', 'generated_program_invalid')
+                    'ordered member coordinate is outside the view extent', 'generated_program_invalid',
+                    view=name, index=ast.unparse(index)[:160], extent=extent,
+                    actual_bounds=[lo, hi], line=index.lineno, column=index.col_offset + 1)
             complete &= lo == 0 and hi + 1 == extent
             if 'strides' in view:
                 offset = f"({offset} + ({code}) * {view['strides'][axis]}LL)"
@@ -181,6 +307,66 @@ class OrderedKernel:
                     previous[owner].intersection_update(projection[owner])
         return f"p{view['position']}[{offset}]", view['dtype']
 
+    def slice_axis(self, node):
+        indices = node.slice.elts if isinstance(node.slice, ast.Tuple) else [node.slice]
+        axes = [(axis, index) for axis, index in enumerate(indices) if isinstance(index, ast.Slice)]
+        if not axes:
+            return None
+        require(len(axes) == 1 and all(v is None for v in (axes[0][1].lower, axes[0][1].upper, axes[0][1].step)),
+                'ordered rows require a single whole-axis slice', 'generated_program_invalid')
+        return axes[0][0]
+
+    def slice_member(self, node, axis):
+        require(isinstance(node.value, ast.Name) and node.value.id in self.views,
+                'ordered slice requires a declared view', 'generated_program_invalid')
+        view = self.views[node.value.id]
+        indices = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+        require(len(indices) == len(view['shape']), 'ordered slice rank mismatch', 'generated_program_invalid')
+        row = Row(view['dtype'], view['shape'][axis])
+        lane = self.fresh()
+        while lane in self.values or lane in self.views or lane == self.namespace:
+            lane = self.fresh()
+        indices[axis] = ast.copy_location(ast.Name(id=lane, ctx=ast.Load()), indices[axis])
+        member = ast.copy_location(
+            ast.Subscript(value=node.value, slice=ast.Tuple(elts=indices, ctx=ast.Load()), ctx=node.ctx), node)
+        self.values[lane] = (lane, 'index', (0, row.extent - 1))
+        return member, lane, row
+
+    def map_row(self, row, operands, scalar, *, lane=None):
+        self.uses_rows = True
+        lane = lane or self.fresh()
+        captures, values = [], []
+        for code, dtype in operands:
+            local = self.fresh()
+            captures.append(f'const auto {local} = {code};')
+            values.append(f'{local}.data[{lane}]' if isinstance(dtype, Row) else local)
+        result = self.fresh()
+        return ('([&]() { ' + ' '.join(captures) + f' {row.native_type} {result}; '
+                f'for (int {lane} = 0; {lane} < {row.extent}; ++{lane}) {{ '
+                f'{result}.data[{lane}] = {scalar(values)}; }} return {result}; }}())')
+
+    def row_call(self, node):
+        if self.op(node.func, 'zeros'):
+            require(len(node.args) == 2 and not node.keywords and self.op(node.args[1], 'f32'),
+                    'ordered zeros requires a view dimension and I.f32', 'generated_program_invalid',
+                    **call_location(node))
+            extent = self.dimension(node.args[0])
+            require(extent is not None and extent > 0, 'ordered zeros requires a view dimension',
+                    'generated_program_invalid', **call_location(node))
+            row = Row('f32', extent)
+            self.uses_rows = True
+            return f'{row.native_type}{{}}', row
+        require(len(node.args) == 1 and not node.keywords, 'ordered sum requires a row',
+                'generated_program_invalid', **call_location(node))
+        code, row = self.expression(node.args[0])
+        require(isinstance(row, Row) and row.dtype == 'f32', 'ordered sum requires f32 members',
+                'generated_program_invalid', **call_location(node))
+        value, lane, total = self.fresh(), self.fresh(), self.fresh()
+        add = self.float_binary(total, f'{value}.data[{lane}]', '+', 'f32')
+        return (f'([&]() {{ const auto {value} = {code}; float {total} = 0.0f; '
+                f'for (int {lane} = 0; {lane} < {row.extent}; ++{lane}) '
+                f'{total} = {add}; return {total}; }}())', 'f32')
+
     def expression(self, node):
         index = self.index(node)
         if index is not None:
@@ -197,7 +383,28 @@ class OrderedKernel:
             from .dsl import f32_literal
             return float(f32_literal(node)).hex() + 'f', 'f32'
         if isinstance(node, ast.Subscript):
-            return self.access(node)
+            row_axis = self.slice_axis(node)
+            if row_axis is None:
+                return self.access(node)
+            member, lane, row = self.slice_member(node, row_axis)
+            value, _ = self.access(member, row_axis=row_axis)
+            del self.values[lane]
+            return self.map_row(row, (), lambda _: value, lane=lane), row
+        if isinstance(node, ast.Call) and self.op(node.func, 'gather'):
+            require(len(node.args) == 2 and len(node.keywords) == 2,
+                    'I.gather requires a view, an index, valid and fill', 'generated_program_invalid',
+                    **call_location(node))
+            options = {keyword.arg: keyword.value for keyword in node.keywords}
+            require(set(options) == {'valid', 'fill'},
+                    'I.gather requires valid and fill keywords', 'generated_program_invalid',
+                    **call_location(node))
+            view, index = node.args
+            require(isinstance(view, ast.Name) and view.id in self.views,
+                    'I.gather requires a declared view', 'generated_program_invalid',
+                    **call_location(node))
+            loaded = ast.Subscript(value=view, slice=index, ctx=ast.Load())
+            guarded = ast.IfExp(test=options['valid'], body=loaded, orelse=options['fill'])
+            return self.expression(ast.copy_location(guarded, node))
         if self.op(node, 'inf'):
             return 'CUDART_INF_F', 'f32'
         if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
@@ -212,18 +419,33 @@ class OrderedKernel:
                              'For a general FP16 value, widen to f32, negate, then narrow to f16.',
                     )
                 raise LiftError('bench_unsupported', 'unsupported unary operand type', **details)
-            return f'(-{code})', dtype
+            code = self.flush(code, dtype, self.input_denormal)
+            return self.flush(f'(-{code})', dtype, self.output_denormal), dtype
         if isinstance(node, ast.BinOp) and type(node.op) in BINARY:
             left, ltype = self.expression(node.left)
             right, rtype = self.expression(node.right)
             operation = type(node.op)
             operator = BINARY[operation]
+            if isinstance(ltype, Row) or isinstance(rtype, Row):
+                row = ltype if isinstance(ltype, Row) else rtype
+                require(all(dtype in (row, row.dtype) for dtype in (ltype, rtype))
+                        and operation in (ast.Add, ast.Sub, ast.Mult, ast.Div),
+                        'incompatible ordered row arithmetic', 'bench_unsupported')
+                code = self.map_row(row, [(left, ltype), (right, rtype)],
+                                    lambda operands: self.row_binary(operands, operation, row.dtype))
+                return code, row
             details = {'operator': operator, 'operand_types': [ltype, rtype],
                        'line': node.lineno, 'column': node.col_offset + 1}
             require(ltype == rtype, 'ordered arithmetic requires matching operand types',
                     'generated_program_invalid', **details)
+            if operation in (ast.FloorDiv, ast.Mod):
+                require(ltype in INTEGER_LIMITS, 'ordered division and remainder require integers',
+                        'generated_program_invalid', **details)
+                self.integer_bounds(node, ltype)
+                self.uses_floor_division |= operation is ast.FloorDiv
+                return signed_division_code(operation, left, right, ltype), ltype
             if ltype in {'f16', 'bf16'} and operation in NARROW_BINARY:
-                return f'{NARROW_BINARY[operation]}({left}, {right})', ltype
+                return self.narrow_binary(left, right, operation, ltype), ltype
             if ltype in UNSIGNED_TYPES and operation in (ast.Add, ast.Sub, ast.Mult):
                 unsigned = UNSIGNED_TYPES[ltype]
                 return (f'static_cast<{TYPES[ltype]}>('
@@ -235,18 +457,25 @@ class OrderedKernel:
                 return f'({left} {operator} {right})', ltype
             require(ltype in FLOAT_ARITHMETIC, 'ordered arithmetic operator is unsupported for this type',
                     'bench_unsupported', **details)
-            return f'({left} {operator} {right})', ltype
+            return self.float_binary(left, right, operator, ltype), ltype
         if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in COMPARE:
             left, ltype = self.expression(node.left)
             right, rtype = self.expression(node.comparators[0])
             require(ltype == rtype and ltype in FLOAT_ARITHMETIC | {'i32', 'i64', 'index'},
                     'comparison type mismatch', 'generated_program_invalid')
+            left = self.flush(left, ltype, self.input_denormal)
+            right = self.flush(right, rtype, self.input_denormal)
             return f'({left} {COMPARE[type(node.ops[0])]} {right})', 'bool'
         if isinstance(node, ast.IfExp):
             cond, ctype = self.expression(node.test)
             require(ctype == 'bool', 'conditional requires a boolean', 'generated_program_invalid')
-            yes = self.conditional_value(node.test, node.body, True)
-            no = self.conditional_value(node.test, node.orelse, False)
+            unreachable = object()
+            yes = self.conditional_value(node.test, node.body, True, unreachable=unreachable)
+            no = self.conditional_value(node.test, node.orelse, False, unreachable=unreachable)
+            if yes is unreachable:
+                return no
+            if no is unreachable:
+                return yes
             if yes is None or no is None:
                 return yes or no
             yes, ytype = yes
@@ -269,6 +498,8 @@ class OrderedKernel:
             require(name not in {'f16', 'bf16'},
                     f'I.{name} is a dtype; use I.cast(value, I.{name})',
                     'generated_program_invalid')
+            if name in {'zeros', 'sum'}:
+                return self.row_call(node)
             if name in MATH_OPERATIONS:
                 return self.math_call(MATH_OPERATIONS[name], node)
         if node.keywords:
@@ -289,6 +520,8 @@ class OrderedKernel:
             return f'({value})', 'i32'
         if self.op(node.func, 'cast') and len(node.args) == 2:
             target = self.dtype_tag(node.args[1])
+            require(target in TYPES, 'unknown ordered cast dtype', 'generated_program_invalid',
+                    **call_location(node))
             operand = node.args[0]
             negative = isinstance(operand, ast.UnaryOp) and isinstance(operand.op, ast.USub)
             literal = operand.operand if negative else operand
@@ -303,75 +536,182 @@ class OrderedKernel:
                     return '(-9223372036854775807LL - 1LL)', target
                 return f'static_cast<{TYPES[target]}>({value})', target
             code, source = self.expression(operand)
-            if target == source:
-                return code, source
-            conversion = FLOAT_CASTS.get((source, target))
-            if conversion is not None:
-                return f'{conversion}({code})', target
-            if (source, target) in NATIVE_CASTS:
-                return f'static_cast<{TYPES[target]}>({code})', target
-            if (source, target) == ('f32', 'i32'):
-                return f'__float2int_rz({code})', 'i32'
-            raise LiftError('bench_unsupported', 'unsupported ordered cast', source_dtype=source,
-                            target_dtype=ast.unparse(node.args[1])[:120], **call_location(node))
+            if isinstance(source, Row):
+                row = Row(target, source.extent)
+                code = self.map_row(
+                    row, [(code, source)],
+                    lambda members: self.cast_scalar(members[0], source.dtype, target, node),
+                )
+                return code, row
+            return self.cast_scalar(code, source, target, node), target
         if self.op(node.func, 'bitcast'):
             require(len(node.args) == 2, 'I.bitcast requires a value and dtype',
                     'generated_program_invalid', **call_location(node))
             code, source = self.expression(node.args[0])
             target = self.dtype_tag(node.args[1])
-            conversion = CUDA_BITCASTS.get((source, target))
-            require(conversion is not None, 'I.bitcast requires matching integer and float widths',
+            if isinstance(source, Row):
+                require((source.dtype, target) in CUDA_BITCASTS,
+                        'I.bitcast requires matching integer and float widths',
+                        'generated_program_invalid', **call_location(node))
+                row = Row(target, source.extent)
+                return self.map_row(row, [(code, source)],
+                                    lambda members: self.bitcast_scalar(members[0], source.dtype, target)), row
+            require((source, target) in CUDA_BITCASTS,
+                    'I.bitcast requires matching integer and float widths',
                     'generated_program_invalid', source_dtype=source, target_dtype=target, **call_location(node))
-            if self.cpu:
-                return f'__builtin_bit_cast({TYPES[target]}, {code})', target
-            return f'static_cast<{TYPES[target]}>({conversion}({code}))', target
+            return self.bitcast_scalar(code, source, target), target
         raise LiftError('bench_unsupported', 'unsupported ordered DSL call', **call_location(node))
+
+    def bitcast_scalar(self, code, source, target):
+        if self.cpu:
+            return f'__builtin_bit_cast({TYPES[target]}, {code})'
+        conversion = CUDA_BITCASTS[(source, target)]
+        return f'static_cast<{TYPES[target]}>({conversion}({code}))'
 
     def dtype_tag(self, node):
         if isinstance(node, ast.Attribute) and self.op(node, node.attr):
             return 'bool' if node.attr == 'bool_' else node.attr
         return None
 
+    def cast_scalar(self, code, source, target, node):
+        if target == source:
+            return code
+        conversion = FLOAT_CASTS.get((source, target))
+        if conversion is not None:
+            return f'{conversion}({code})'
+        if (source, target) in NATIVE_CASTS:
+            return f'static_cast<{TYPES[target]}>({code})'
+        if (source, target) == ('f32', 'i32'):
+            return f'__float2int_rz({code})'
+        raise LiftError('bench_unsupported', 'unsupported ordered cast', source_dtype=source,
+                        target_dtype=ast.unparse(node.args[1])[:120], **call_location(node))
+
+    def flush(self, code, dtype, mode):
+        if mode not in ('preserve-sign', 'positive-zero'):
+            return code
+        signed_zero = 'true' if mode == 'preserve-sign' else 'false'
+        if dtype in ('f16', 'bf16'):
+            widen = FLOAT_CASTS[(dtype, 'f32')]
+            narrow = FLOAT_CASTS[('f32', dtype)]
+            minimum = '0x1p-14f' if dtype == 'f16' else 'FLT_MIN'
+            self.uses_flush = True
+            return f'{narrow}(intentlift_flush<float>({widen}({code}), {minimum}, {signed_zero}))'
+        if dtype in FLOAT_ARITHMETIC:
+            minimum = 'FLT_MIN' if dtype == 'f32' else 'DBL_MIN'
+            self.uses_flush = True
+            return f'intentlift_flush<{TYPES[dtype]}>({code}, {minimum}, {signed_zero})'
+        return code
+
+    def float_binary(self, left, right, operator, dtype):
+        left = self.flush(left, dtype, self.input_denormal)
+        right = self.flush(right, dtype, self.input_denormal)
+        return self.flush(f'({left} {operator} {right})', dtype, self.output_denormal)
+
+    def narrow_binary(self, left, right, operation, dtype):
+        left = self.flush(left, dtype, self.input_denormal)
+        right = self.flush(right, dtype, self.input_denormal)
+        code = f'{NARROW_BINARY[operation]}({left}, {right})'
+        return self.flush(code, dtype, self.output_denormal)
+
+    def row_binary(self, operands, operation, dtype):
+        if dtype in FLOAT_ARITHMETIC:
+            return self.float_binary(*operands, BINARY[operation], dtype)
+        if dtype in ('f16', 'bf16') and operation in NARROW_BINARY:
+            return self.narrow_binary(*operands, operation, dtype)
+        if dtype in UNSIGNED_TYPES and operation in (ast.Add, ast.Sub, ast.Mult):
+            left, right = operands
+            unsigned = UNSIGNED_TYPES[dtype]
+            return (f'static_cast<{TYPES[dtype]}>('
+                    f'static_cast<{unsigned}>({left}) {BINARY[operation]} '
+                    f'static_cast<{unsigned}>({right}))')
+        raise LiftError('bench_unsupported', 'unsupported ordered row arithmetic type or operator',
+                        dtype=dtype, operator=BINARY[operation])
+
     def math_call(self, operation, node):
-        check_math_call(operation, node, LiftError)
+        flags = check_math_call(operation, node, LiftError, native=True)
         operands = [self.expression(arg) for arg in node.args]
-        operand_types = [dtype for _, dtype in operands]
-        if any(dtype != 'f32' for dtype in operand_types):
-            details = call_location(node)
-            raise LiftError('generated_program_invalid', f"{details['callee']} requires f32 scalar operands",
-                            expected_operand_type='f32', operand_types=operand_types, **details)
-        args = ', '.join(code for code, _ in operands)
-        return f'{operation.native}({args})', operation.result_type
+        rows = {dtype for _, dtype in operands if isinstance(dtype, Row)}
+        require(len(rows) <= 1, 'ordered math row extents differ', 'generated_program_invalid',
+                **call_location(node))
+        row = next(iter(rows), None)
+        types = [dtype.dtype if isinstance(dtype, Row) else dtype for _, dtype in operands]
+        name = node.func.attr
+        dtype = types[0]
+        supported = FLOAT_ARITHMETIC | {'f16', 'bf16'} if name == 'fdiv' else {'f32'}
+        require(dtype in supported and all(t == dtype for t in types), 'ordered math operand types differ or are unsupported',
+                'generated_program_invalid', operand_types=types, **call_location(node))
+        require(not row or name in {'sin', 'cos', 'log2', 'exp2', 'tanh', 'log', 'rsqrt',
+                                    'pow', 'fma', 'isnan', 'isfinite', 'fdiv'},
+                'ordered math does not support this row operation', 'bench_unsupported',
+                **call_location(node))
+        result_type = dtype if name == 'fdiv' else operation.result_type
+        input_mode, output_mode = self.input_denormal, self.output_denormal
+        if 'flush_to_zero' in flags:
+            if not flags['flush_to_zero']:
+                input_mode = output_mode = 'ieee'
+            elif self.denormal == 'ieee':
+                input_mode = output_mode = 'preserve-sign'
+
+        def scalar(codes):
+            # Approximate mode permits the reference implementation to retain higher accuracy.
+            args = [self.flush(code, dtype, input_mode) for code in codes]
+            if name == 'fdiv' and dtype in ('f16', 'bf16'):
+                wide = [FLOAT_CASTS[(dtype, 'f32')] + '(' + arg + ')' for arg in args]
+                narrowed = FLOAT_CASTS[('f32', dtype)]
+                code = f'{narrowed}(__fdiv_rn({wide[0]}, {wide[1]}))'
+            elif name == 'fdiv' and dtype == 'f64':
+                code = f'({args[0]} / {args[1]})'
+            else:
+                code = f"{operation.native}({', '.join(args)})"
+            return self.flush(code, result_type, output_mode)
+
+        if row is not None:
+            result = Row(result_type, row.extent)
+            return self.map_row(result, operands, scalar), result
+        return scalar([code for code, _ in operands]), result_type
 
     def conditional_value(self, predicate, expression, taken, lower=None, unreachable=None):
-        """Refine simple signed bounds in each executable arm of a selection."""
+        """Refine index bounds under the selected comparison arm."""
         lower = lower or self.expression
-        if (not isinstance(predicate, ast.Compare) or len(predicate.ops) != 1
-                or not isinstance(predicate.left, ast.Name)):
+        if not isinstance(predicate, ast.Compare) or len(predicate.ops) != 1:
             return lower(expression)
-        name = predicate.left.id
-        prior = self.values.get(name)
-        rhs = self.index(predicate.comparators[0])
-        if prior is None or prior[1] != 'index' or rhs is None or rhs[1][0] != rhs[1][1]:
+        lhs = self.index(predicate.left)
+        rhs_node = predicate.comparators[0]
+        rhs = self.index(rhs_node)
+        if lhs is None or rhs is None:
             return lower(expression)
         op = type(predicate.ops[0])
-        limit = rhs[1][0]
-        lo, hi = prior[2]
-        if op is ast.Lt or op is ast.LtE:
-            boundary = limit + (op is ast.LtE)
-            lo, hi = (lo, min(hi, boundary - 1)) if taken else (max(lo, boundary), hi)
-        elif op is ast.Gt or op is ast.GtE:
-            boundary = limit + (op is ast.Gt)
-            lo, hi = (max(lo, boundary), hi) if taken else (lo, min(hi, boundary - 1))
-        elif (op is ast.Eq and taken) or (op is ast.NotEq and not taken):
-            lo, hi = max(lo, limit), min(hi, limit)
+        if not taken:
+            op = {ast.Lt: ast.GtE, ast.LtE: ast.Gt, ast.Gt: ast.LtE,
+                  ast.GtE: ast.Lt, ast.Eq: ast.NotEq, ast.NotEq: ast.Eq}.get(op)
+        lo, hi = lhs[1]
+        rhs_lo, rhs_hi = rhs[1]
+        left_key, right_key = ast.dump(predicate.left), ast.dump(rhs_node)
+        difference = None
+        if op in (ast.Lt, ast.LtE):
+            hi = min(hi, rhs_hi - (op is ast.Lt))
+            difference = right_key, left_key
+        elif op in (ast.Gt, ast.GtE):
+            lo = max(lo, rhs_lo + (op is ast.Gt))
+            difference = left_key, right_key
+        elif op is ast.Eq:
+            lo, hi = max(lo, rhs_lo), min(hi, rhs_hi)
         if lo > hi:
-            return unreachable
-        self.values[name] = (prior[0], prior[1], (lo, hi))
+            return unreachable if unreachable is not None else lower(expression)
+        previous = self.index_facts.get(left_key)
+        added = difference is not None and difference not in self.nonnegative_differences
+        self.index_facts[left_key] = lo, hi
+        if added:
+            self.nonnegative_differences.add(difference)
         try:
             return lower(expression)
         finally:
-            self.values[name] = prior
+            if previous is None:
+                del self.index_facts[left_key]
+            else:
+                self.index_facts[left_key] = previous
+            if added:
+                self.nonnegative_differences.remove(difference)
 
     def parallel(self, loop):
         return (isinstance(loop, ast.For) and isinstance(loop.iter, ast.Call)
@@ -444,7 +784,8 @@ class OrderedKernel:
                 static = isinstance(stmt.iter, ast.Call) and self.op(stmt.iter.func, 'static_range')
                 require(isinstance(stmt.target, ast.Name) and isinstance(stmt.iter, ast.Call)
                         and (static and len(stmt.iter.args) == 1
-                             or self.op(stmt.iter.func, 'ordered') and len(stmt.iter.args) in (1, 2))
+                             or (self.op(stmt.iter.func, 'ordered') or self.op(stmt.iter.func, 'fold'))
+                             and len(stmt.iter.args) in (1, 2))
                         and not stmt.iter.keywords and not stmt.orelse,
                         'expected an explicitly ordered loop', 'bench_unsupported')
                 name = stmt.target.id
@@ -479,6 +820,27 @@ class OrderedKernel:
                 self.emit('}')
                 self.values = saved
                 continue
+            if isinstance(stmt, ast.If) and not stmt.orelse and len(stmt.body) == 1:
+                store = stmt.body[0]
+                if (isinstance(store, ast.Assign) and len(store.targets) == 1
+                        and isinstance(store.targets[0], ast.Subscript)):
+                    target = store.targets[0].value
+                    require(isinstance(target, ast.Name) and target.id in self.views
+                            and self.views[target.id]['mode'] == 'inout',
+                            'ordered guarded write requires an InOut view', 'generated_program_invalid')
+                    guard, dtype = self.expression(stmt.test)
+                    require(dtype == 'bool', 'ordered guarded write requires a boolean',
+                            'generated_program_invalid')
+                    self.emit(f'if ({guard}) {{')
+                    self.indent += 1
+                    skipped = object()
+                    result = self.conditional_value(
+                        stmt.test, store, True, lambda expr: self.statements([expr], immutable), skipped)
+                    self.indent -= 1
+                    self.emit('}')
+                    if result is skipped:
+                        self.written.add(target.id)
+                    continue
             if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
                 details = {'node_kind': type(stmt).__name__, 'line': stmt.lineno, 'column': stmt.col_offset + 1}
                 if isinstance(stmt, ast.If):
@@ -491,9 +853,24 @@ class OrderedKernel:
             target = stmt.targets[0]
             source, dtype = self.expression(stmt.value)
             if isinstance(target, ast.Subscript):
-                dest, target_dtype = self.access(target, store=True)
-                require(dtype == target_dtype, 'ordered output dtype mismatch', 'generated_program_invalid')
-                self.emit(f'{dest} = {source};')
+                axis = self.slice_axis(target)
+                if axis is None:
+                    dest, target_dtype = self.access(target, store=True)
+                    require(dtype == target_dtype, 'ordered output dtype mismatch', 'generated_program_invalid')
+                    self.emit(f'{dest} = {source};')
+                else:
+                    member, lane, row = self.slice_member(target, axis)
+                    dest, _ = self.access(member, store=True, row_axis=axis)
+                    del self.values[lane]
+                    require(dtype == row, 'ordered row output dtype or extent mismatch',
+                            'generated_program_invalid')
+                    local = self.fresh()
+                    self.emit(f'const auto {local} = {source};')
+                    self.emit(f'for (int {lane} = 0; {lane} < {row.extent}; ++{lane}) {{')
+                    self.indent += 1
+                    self.emit(f'{dest} = {local}.data[{lane}];')
+                    self.indent -= 1
+                    self.emit('}')
                 self.written.add(target.value.id)
                 continue
             require(isinstance(target, ast.Name) and target.id not in self.views and target.id != self.namespace,
@@ -503,7 +880,8 @@ class OrderedKernel:
                 dest = self.fresh()
                 bounds = self.index(stmt.value)[1] if dtype == 'index' else None
                 self.values[target.id] = (dest, dtype, bounds)
-                self.emit(f'{TYPES[dtype]} {dest} = {source};')
+                native_type = dtype.native_type if isinstance(dtype, Row) else TYPES[dtype]
+                self.emit(f'{native_type} {dest} = {source};')
             else:
                 dest, previous, bound = old
                 require(target.id not in immutable, 'parallel loop cannot update an enclosing local',
@@ -552,18 +930,31 @@ class OrderedKernel:
         arguments = []
         for p in self.views.values():
             name = f"p{p['position']}"
-            if self.cpu and p['kind'] == 'scalar' and p['dtype'] == 'f16':
+            if self.cpu and p['kind'] == 'scalar' and p['dtype'] in ('f16', 'bf16'):
                 arguments.append(f'uint16_t bits_{name}')
-                self.lines.insert(0, f'    const __half {name} = __builtin_bit_cast(__half, bits_{name});')
+                dtype = TYPES[p['dtype']]
+                self.lines.insert(0, f'const {dtype} {name} = __builtin_bit_cast({dtype}, bits_{name});')
             else:
                 arguments.append(f"{TYPES[p['dtype']]} {'*' if p['kind'] == 'pointer' else ''}{name}")
         params = ', '.join(arguments)
+        helpers = (FLOOR_DIVISION.format(qualifier='' if self.cpu else '__device__ ')
+                   if self.uses_floor_division else '')
+        if self.uses_flush:
+            qualifier = '' if self.cpu else '__device__ '
+            helpers += (
+                '#include <float.h>\n#include <math.h>\n'
+                'template <typename T>\n'
+                f'{qualifier}static inline T intentlift_flush(T value, T minimum, bool preserve_sign) {{\n'
+                '    return value != T(0) && fabs(value) < minimum\n'
+                '        ? (preserve_sign ? T(copysign(T(0), value)) : T(0)) : value;\n'
+                '}\n'
+            )
+        if self.uses_rows:
+            helpers += 'template <typename T, int N> struct IntentliftRow { T data[N]; };\n'
         if self.cpu:
-            require(not any(self.op(node, 'bf16') for node in ast.walk(self.function)),
-                    'native CPU backend does not implement bfloat16', 'bench_unsupported')
             lines = '\n'.join('    ' + line for line in self.lines)
-            return (f'extern "C" void execute({params}) {{\n'
+            return (helpers + f'extern "C" void execute({params}) {{\n'
                     f'    for (int linear = 0; linear < {size}; ++linear) {{\n{lines}\n    }}\n}}\n')
         native = ('#include <stdint.h>\n#include <cuda_fp16.h>\n#include <cuda_bf16.h>\n#include <math_constants.h>\n'
-                  f'extern "C" __global__ void execute({params}) {{\n' + '\n'.join(self.lines) + '\n}\n')
+                  + helpers + f'extern "C" __global__ void execute({params}) {{\n' + '\n'.join(self.lines) + '\n}\n')
         return native, ((size + 127) // 128, 1, 1), (128, 1, 1)

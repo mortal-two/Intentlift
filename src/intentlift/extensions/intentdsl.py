@@ -61,15 +61,50 @@ def emit(program, context, registry):
         require(1 <= rank <= 4, "scan emitter requires views of rank at most four")
         indices = tuple(f"i{axis}" for axis in range(rank))
     else:
-        require(rank in {1, 2}, "pointwise emitter requires rank one or two")
-        indices = ("i",) if rank == 1 else ("row", "col")
+        require(1 <= rank <= 4, "pointwise emitter requires rank one through four")
+        indices = ("i",) if rank == 1 else (("row", "col") if rank == 2 else tuple(f"i{axis}" for axis in range(rank)))
     member = ", ".join(indices)
     out = f"arg{program['store']}"
 
+    def index_expr(poly):
+        terms = []
+        for coefficient, slots in poly:
+            factors = [str(abs(coefficient))] + [slot if isinstance(slot, str) else f'I.cast(arg{slot}, I.index)' for slot in slots]
+            term = '(' + ' * '.join(factors) + ')'
+            terms.append((coefficient < 0, term))
+        result = '0'
+        for negative, term in terms:
+            result = '(' + result + (' - ' if negative else ' + ') + term + ')'
+        return result
+
     def expr(node):
         op = node["op"]
+        if op == 'literal64':
+            from ._double_emit import literal
+            return literal(node['value'])
+        if op == 'neg64':
+            from ._double_emit import literal
+            return f"({literal(-0.0)} - {expr(node['args'][0])})"
+        if op == 'log64':
+            from ._double_emit import logarithm
+            value = expr(node['args'][0])
+            return logarithm(value, lines, indent, 'log64_' + str(len(lines)) + '_')
+        if op == 'index_float':
+            return f"I.cast({index_expr(node['polynomial'])}, I.f32)"
+        if op == 'serial_affine_read':
+            address = f"(i * {index_expr(node['step'])} + {index_expr(node['offset'])})"
+            value = f"arg{node['slot']}[{address}]"
+            return f"(({value} if {address} < arg{node['slot']}.dim(0) else I.f32(0.0)) if {address} >= 0 else I.f32(0.0))"
+        if op == 'affine_read':
+            address = f"(owner * {index_expr(node['step'])} + {index_expr(node['offset'])})"
+            # Bounds are already proved on the source active domain. Repeat
+            # them explicitly so interval-only DSL frontends can check reads.
+            value = f"arg{node['slot']}[{address}]"
+            return f"(({value} if {address} < arg{node['slot']}.dim(0) else I.f32(0.0)) if {address} >= 0 else I.f32(0.0))"
+        if op == 'local':
+            return node['name']
         if op == "read":
-            coordinates = ", ".join(indices[axis] for axis in node["axes"])
+            coordinates = ", ".join((indices + tuple(f'k{a}' for a in range(rank, rank + 4)))[axis] for axis in node["axes"]) 
             return f"arg{node['slot']}[{coordinates}]"
         if op == "scalar":
             return f"arg{node['slot']}"
@@ -96,7 +131,28 @@ def emit(program, context, registry):
              "def lifted(" + ", ".join(annotations) + "):"]
     lines.extend(parallel_headers(out, indices))
     indent = "    " * (rank + 1)
-    if expression["op"] == "segmented_scan":
+    if expression['op'] == 'private_serial':
+        def statements(items, pad):
+            for item in items:
+                if item['op'] == 'assign':
+                    lines.append(f"{pad}{item['name']} = {expr(item['value'])}")
+                else:
+                    lines.append(f"{pad}for k{item['axis']} in I.ordered({index_expr(item['bound'])}):")
+                    statements(item['body'], pad + '    ')
+        statements(expression['statements'], indent)
+        lines.append(f"{indent}{out}[{member}] = {expr(expression['value'])}")
+    elif expression['op'] == 'sparse_member':
+        step = index_expr(expression['step'])
+        offset = index_expr(expression['offset'])
+        bound = index_expr(expression['bound'])
+        old = f'{out}[{member}]'
+        value = expr(expression['value'])
+        value = f'({value} if owner * {step} + {offset} == i else {old})'
+        value = f'({value} if owner < {bound} else {old})'
+        value = f'({value} if owner >= 0 else {old})'
+        lines.append(f'{indent}owner = (i - {offset}) // {step}')
+        lines.append(f'{indent}{out}[{member}] = {value}')
+    elif expression["op"] == "segmented_scan":
         source = f"arg{expression['source']}"
         scan = scan_statements(out, member, source, indices, expression["axis"], expression["segment"])
         lines.extend(indent + text for text in scan)

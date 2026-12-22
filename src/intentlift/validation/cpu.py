@@ -1,4 +1,4 @@
-"""Compile the checked scalar IntentDSL subset to a native host function."""
+"""Compile checked IntentDSL to a native host function."""
 import ctypes
 from pathlib import Path
 import shutil
@@ -18,6 +18,23 @@ static inline float __half2float(__half x) { return static_cast<float>(x); }
 static inline __half __float2half_rn(float x) { return static_cast<__half>(x); }
 static inline __half __hadd(__half a, __half b) { return static_cast<__half>(a + b); }
 static inline __half __hmul(__half a, __half b) { return static_cast<__half>(a * b); }
+// Match the CUDA storage layout and round each operation to BF16.
+struct __nv_bfloat16 { uint16_t bits; };
+static inline float __bfloat162float(__nv_bfloat16 x) {
+    return __builtin_bit_cast(float, static_cast<uint32_t>(x.bits) << 16);
+}
+static inline __nv_bfloat16 __float2bfloat16_rn(float x) {
+    const uint32_t bits = __builtin_bit_cast(uint32_t, x);
+    if ((bits & 0x7fffffffU) > 0x7f800000U)
+        return {static_cast<uint16_t>((bits >> 16) | 0x40U)};
+    return {static_cast<uint16_t>((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16)};
+}
+static inline __nv_bfloat16 __hadd(__nv_bfloat16 a, __nv_bfloat16 b) {
+    return __float2bfloat16_rn(__bfloat162float(a) + __bfloat162float(b));
+}
+static inline __nv_bfloat16 __hmul(__nv_bfloat16 a, __nv_bfloat16 b) {
+    return __float2bfloat16_rn(__bfloat162float(a) * __bfloat162float(b));
+}
 static inline float __fdiv_rn(float a, float b) { return a / b; }
 static inline float rsqrtf(float x) { return 1.0f / sqrtf(x); }
 static inline int __float2int_rz(float x) {

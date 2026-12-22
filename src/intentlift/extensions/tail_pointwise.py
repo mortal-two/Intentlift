@@ -176,6 +176,12 @@ def capture(parsed, context, registry):
 
     def expression(node):
         node = unwrap(node)
+        if (node['kind'] == 'ImplicitCastExpr' and node.get('castKind') == 'IntegralToFloating'
+                and len(children(node)) == 1):
+            literal = unwrap(children(node)[0])
+            require(literal['kind'] == 'IntegerLiteral' and qual_type(node) == 'float',
+                    'only integral literals may widen in a guarded f32 expression')
+            return {'op': 'literal', 'value': float(int(literal['value']))}
         require(qual_type(node) in {'float', 'const float'}, 'guarded expression must be f32')
         if node['kind'] == 'ArraySubscriptExpr':
             info, indices = access(node, 'input')
