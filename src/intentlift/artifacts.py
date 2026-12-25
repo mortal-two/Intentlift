@@ -21,7 +21,7 @@ class Artifact:
             "schema": "intentlift-artifact-1",
             "backend": self.backend,
             "kind": self.kind,
-            "path": str(self.path),
+            "path": str(self.path.resolve()),
             "entrypoints": list(self.entrypoints),
             "runtime": self.runtime,
         }

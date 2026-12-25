@@ -31,6 +31,16 @@ intentlift-nvcc --intentlift-contract kernel.intent.json --intentlift-output ker
 
 `.intent.json` 是一个真实的运行时产物清单，它指向生成的 `.intent.py` 和后端名称。`intentlift-runtime` 可以读取这个清单并通过已安装的 Intent runtime 加载 Kernel。当前 wrapper 在 Intentlift 生成 IntentDSL 后，如果调用方要求 `.o`、`.so` 或其他二进制产物而后端没有真实产物适配器，会返回 `backend_artifact_unavailable`。它不会把 DSL 源码伪装成 nvcc 二进制，也不会静默回退到真实 nvcc。
 
+Python host 可以通过兼容 runtime 加载该清单。实际执行仍由选定的 Intent 后端负责。
+
+```python
+from intentlift.runtime import CudaCompatibilityRuntime
+
+runtime = CudaCompatibilityRuntime(backend="triton")
+module = runtime.load_module("kernel.intent.json")
+result = module.launch("kernel", input_tensor, output_tensor)
+```
+
 ```bash
 export PYTHONPATH="$PWD/src"
 export LIFT_PYTHON=/path/to/intentlift-env/bin/python

@@ -9,6 +9,7 @@
 - 固定 CUDA 前端在独立 worker 解析原始输入，校验源码归属并在同一解析中按声明 ID 绑定定义。Agent 可通过 `frontend_ast.json` 扩充声明类别、成员引用收集、原文保留和 Clang 警告重试规则。用 8 个 NVIDIA 归约原始合同核对，隔离候选只更新这份规则后，转换 worker 均能取得对应的 `CXXConversionDecl` 函数体。生成循环和区间选择表达式的实现已移入可修改的编译扩展，视图维度语法仍由编译和独立验证共用。
 - 完整运行自动清理编译、验证和候选产物。经过验证的 DSL 返回调用者，显式指定输出路径时可保留。
 - 已新增可安装的 `intentlift-nvcc` 兼容入口。它默认把未登记的 CUDA 命令转发给真实 nvcc，检测到 `--intentlift-contract` 或源文件旁的 `.intent.json` sidecar 后进入 Intentlift。当前后端只能返回 IntentDSL 时，调用方要求 `.o`、`.so` 或其他二进制产物会得到 `backend_artifact_unavailable`，不会伪造产物或静默回退。真实后端产物适配仍待完成。
+- 已新增 `intentlift.artifacts` 和 `intentlift.runtime`。wrapper 可以生成 `intentlift-artifact-1` 运行时清单，Python host 可通过 `CudaCompatibilityRuntime` 加载 IntentDSL 并交给已安装的 Intent runtime 执行。当前没有安装目标后端时返回 `runtime_backend_unavailable`，不会用 Python 模拟设备执行。C++/Python Extension 的二进制加载桥接和目标硬件驱动仍待接入。
 
 ## CUDA 输入库
 
