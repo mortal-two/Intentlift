@@ -4,9 +4,38 @@ import math
 from intentlift.core.errors import require, LiftError
 from ._cuda_ast import (COMPARISONS, assignment, callee, children, declaration, guard, index_values,
                        literal_integer, ordered_body, ordered_loop, qual_type, ref_is,
-                       source_spelling, subscript, unwrap)
+                       source_spelling, subscript, unwrap, walk)
 from ._cuda_math import capture_math
 
+
+
+def effect_summary(fn, abi):
+    """Collect generic write effects before pointwise capture rejects a shape.
+
+    This is diagnostic evidence for Agent and deliberately contains no kernel
+    names, fixed dimensions, or generated DSL recipes.
+    """
+    slots = {a.get("name"): i for i, a in enumerate(abi)}
+    effects = []
+    for node in walk(fn):
+        kind = node.get("kind")
+        if kind == "CallExpr":
+            ref, _ = callee(node)
+            name = ref.get("referencedDecl", {}).get("name") if isinstance(ref, dict) else None
+            if name in {"atomicAdd", "atomicSub", "atomicExch", "atomicCAS", "atomicMax", "atomicMin", "atomicInc", "atomicDec", "atomicAnd", "atomicOr", "atomicXor"}:
+                effects.append({"kind": "atomic_rmw", "operation": name,
+                                "target": next((z.get("name") for z in walk(node)
+                                                if z.get("kind") == "DeclRefExpr" and z.get("referencedDecl", {}).get("name") in slots), None),
+                                "value_type": qual_type(node)})
+        elif kind == "BinaryOperator" and node.get("opcode") in {"=", "+=", "-=", "*=", "/="}:
+            lhs = unwrap(children(node)[0]) if children(node) else {}
+            if lhs.get("kind") == "ArraySubscriptExpr":
+                base = unwrap(children(lhs)[0])
+                target = base.get("name") if base.get("kind") == "DeclRefExpr" else None
+                effects.append({"kind": "store" if node.get("opcode") == "=" else "read_modify_write",
+                                "target": target, "value_type": qual_type(node)})
+    return {"observable_views": [a.get("name") for a in abi if a.get("mode") != "input"],
+            "effects": effects, "effect_count": len(effects)}
 
 def member_axes(indices, shape, output_indices, output_shape, allow_transpose):
     identity = tuple(range(len(output_shape)))
@@ -443,24 +472,31 @@ def capture(parsed, context, registry):
         require(info["name"] == p["name"], "CUDA parameter order/name mismatch", "input_invalid")
         require(info["mode"] in {"input", "output", "inout"}, "unsupported ABI effect")
         if info.get("kind") == "scalar":
+            # Kernel scalar parameters are commonly written `const int` or
+            # `const float`.  Top-level const is an ABI qualifier, not a
+            # different by-value storage type; pointer const remains relevant
+            # below because it controls the permitted access effect.
+            scalar_ty = ty.removeprefix("const ").strip()
             scalar_types = {"int": "i32", "float": "f32"}
             require(info["shape"] == [] and info["mode"] == "input"
-                    and scalar_types.get(ty) == info["dtype"],
+                    and scalar_types.get(scalar_ty) == info["dtype"],
                     "CUDA scalar type differs from supported ABI type", dtype=info["dtype"])
         else:
             pointer_types = {"float *": "f32", "half_t *": "f16", "cutlass::half_t *": "f16", "int *": "i32"}
             require(pointer_types.get(ty.removeprefix("const ")) == info["dtype"],
                     "CUDA pointer type differs from supported storage type", dtype=info["dtype"])
-            require(len(info["shape"]) in ({1, 2, 3, 4} if scan else {1, 2})
+            require(len(info["shape"]) >= 1
                     and all(type(dim) is int and dim > 0 for dim in info["shape"]),
-                    "capture requires positive static rank-one or rank-two views")
+                    "capture requires a positive static-rank view")
             require(not (ty.startswith("const ") and info["mode"] != "input"), "const parameter cannot be output", "input_invalid")
             require(info["dtype"] != "f16" or info["mode"] == "input", "binary16 support requires read-only views")
         bindings[p["id"]] = {**info, "slot": i}
     outputs = [i for i, p in enumerate(abi) if p["mode"] != "input"]
     if scan:
         return capture_segmented_scan(statements, bindings, contract)
-    require(len(outputs) == 1, "pointwise capture requires one observable view")
+    require(len(outputs) == 1, "pointwise capture requires one observable view", "capability_missing",
+            details={"effect_summary": effect_summary(fn, abi),
+                     "next_action": "route multi-effect CUDA body to a generic effect capture"})
     shape = tuple(abi[outputs[0]]["shape"])
     if len(shape) == 1 and (
         (len(statements) == 4 and statements[2]["kind"] == "ForStmt")

@@ -392,12 +392,6 @@ def capture(parsed, context, registry):
     require(target['slot'] == outputs[0], 'store does not target sole observable view')
     private_output = [False]
     def expression(node):
-        if (qual_type(node) == 'double' or
-                (node.get('kind') in {'ImplicitCastExpr', 'CStyleCastExpr'}
-                 and node.get('castKind') == 'FloatingCast'
-                 and any(qual_type(x) == 'double' for x in children(node)))):
-            from ._double_expression import capture as capture_double
-            return capture_double(node, expression, registry)
         # Fold only explicit integer-literal to f32 conversions. Python's
         # binary64 represents every i32 exactly; the emitter rounds to f32.
         while node['kind'] == 'ParenExpr':

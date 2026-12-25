@@ -9,10 +9,10 @@ from .reference import INTEGER_DTYPES, STORAGE_DTYPES
 
 
 SCALAR_TYPES = {
-    'i8': ctypes.c_int8, 'u8': ctypes.c_uint8, 'i16': ctypes.c_int16,
+    'i8': ctypes.c_int8, 'u8': ctypes.c_uint8,
     'i32': ctypes.c_int32, 'i64': ctypes.c_int64, 'u64': ctypes.c_uint64,
     'f16': ctypes.c_uint16, 'bf16': ctypes.c_uint16, 'f32': ctypes.c_float,
-    'f64': ctypes.c_double, 'bool': ctypes.c_bool,
+    'bool': ctypes.c_bool,
 }
 INVALID = 'source_contract_invalid'
 

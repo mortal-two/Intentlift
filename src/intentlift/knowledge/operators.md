@@ -1,5 +1,7 @@
 # 逐元素、访存与执行器
 
+本文件只描述正式 IntentDSL 能力、语义不变量和编译器必须完成的证明。表格中的“转换动作”是需要证明的语义关系，不是给 Agent 保存的固定改写配方。当前源码的等效表达由 Agent 在 `extensions/` 中实现，验证通过后作为通用编译能力保留。
+
 ## 访存证明
 
 把 CUDA 的线程、warp、共享内存和打包形式映射到已有的逻辑域、view、索引、条件访问和效果操作。如果 `threadIdx`、`blockIdx` 或 lane 编号参与索引、比较或写回，用逻辑坐标重建实际使用的值。私有暂存可以用局部值表达，共享暂存可以在证明生产者、读取时点和地址等价后消去。
@@ -21,10 +23,10 @@
 - `_cuda_math.py` 登记 CUDA 数学函数的类型和参数个数。普通 FP32 `sinf`、`cosf`、`log2f` 分别使用单参数 `I.sin`、`I.cos`、`I.log2`。三角函数用弧度。CUDA 的近似内建有独立的数值合同。保留 `I.rsqrt` 的直接倒平方根语义。
 - 标量数学调用的执行覆盖和签名见 `src/intentlift/validation/math_ops.py`。普通 FP32 `tanhf` 用 `I.tanh(value)` 保留双曲正切语义。标量路径支持 FP16、BF16、i32、i64 的同类加乘，i8、u8 读写及拓宽到 i32。保留 FP16、BF16 与 FP32 间的显式转换。FP32 向 i32 转换使用 `I.cast(x, I.i32)`，在定义域内向零截断。整数窄化及取值范围以 ABI 合同为准。
 - `I.fma(a, b, c)` 保留显式三操作数单次舍入。原来的分离乘加按源求值保留。`I.pow(a, b)` 使用两个 FP32 操作数。`I.isnan(x)` 和 `I.isfinite(x)` 使用 FP32 实参并返回布尔值，布尔视图标注为 `I.bool_`。
-- 有序执行器支持 `I.f64`、`I.i16` 视图读写，FP64 基本运算以及 `I.cast` 在 FP32 与 FP64 间的显式转换。按位重解释使用 `I.bitcast`，允许 `f32` 与 `i32`、`f64` 与 `i64` 各自双向重解释。窄整数运算及转换以具体 DSL 表达和验证器签名为准。
-- 正式 DSL 的 `I.atomic_add(view, keys, value, order="relaxed", in_bounds=True)`、`I.atomic_exchange(...)` 和 `I.atomic_cas(view, keys, compare, value, order="relaxed", in_bounds=True)` 使用一维 i32 `InOut` 目标、二维所有者下的一行 i32 键和标量 i32 更新值。三者返回更新前的 i32 成员。常量使用 `I.cast(7, I.i32)`。Lift 验证器支持只读 `keys[row, :]`（合同中的 `input_range` 必须证明目标范围）及 `I.column_index(owner, row)`，支持独立的旧值输出行及直接调用语句。同一目标在多成员行里只支持一次原子调用。保留原子更新、旧值、索引及影响结果的更新顺序。
-- `I.atomic_rmw(view, keys, value, kind="max", order="relaxed", in_bounds=True)` 使用同一索引合同和 i32 旧值返回规则。`kind` 接受 `add`、`exchange`、`max`、`min`、`and`、`or` 和 `xor`。`max`、`min` 是有符号 i32 比较，位操作保留 32 位位模式。同位宽的整数 `atomicSub` 可以使用 `I.atomic_add` 加上按 32 位回绕得到的相反数，保留返回旧值。
-- `I.atomic_update(view, keys, lambda old: replacement, order="relaxed", in_bounds=True)` 对每个键以 CAS 重试提交替换值，返回成功更新前的旧值。索引和目标与 `I.atomic_cas` 相同。lambda 只能读取旧值，接受 `I.cast(literal, I.i32)` 常量、i32 加减乘和按位与或异或、标量比较和条件表达式。CUDA 的 `atomicInc`、`atomicDec` 可以生成此形式。以 `a ^ I.cast(-2147483648, I.i32)` 将无符号顺序映射为有符号顺序。要按解析后的签名核对 unsigned int 指针和操作数。若底层存储是 i32 且通过同位宽指针转换访问，须保留位模式。旧值写回使用独立输出行，忽略旧值时可直接调用；此时可用已存在的二维键视图作为并行域。
+- 有序执行器支持神经网络所需的 FP16、BF16、FP32、整数索引和布尔 Mask 视图。FP64 目标视图和 I16 目标视图不属于当前 Intentlift 的机器学习输入合同。按位重解释仅保留 FP32 与 i32 的等宽组合。
+- 需要显式并发协调时，正式 DSL 的 `I.atomic.add`（兼容写法为 `I.atomic_add`）使用一维 `InOut` 目标、二维所有者下的一行 i32 键和与目标元素类型相同的标量更新值。它支持 i32 和 f32 两种公开合同，并返回更新前的同类型成员。f32 版本是多后端 FP32 原子加语义，允许后端使用原生原子指令或 CAS 序列，竞争更新顺序由运行时决定。`I.atomic.exchange`、`I.atomic.compare_exchange`（兼容写法为 `I.atomic_exchange`、`I.atomic_cas`）仍使用 i32 目标与 i32 标量。它们只能在源码观察旧值、ticket、claim、CAS 状态或内存序时使用。无旧值用途的多贡献合并应使用 `scatter_reduce` 或正式高层归约，不得用 `atomic_add` 代替。常量使用 `I.cast(7, I.i32)` 或显式 FP32 标量。Lift 验证器支持只读 `keys[row, :]`（合同中的 `input_range` 必须证明目标范围）及 `I.column_index(owner, row)`，支持独立的旧值输出行及直接调用语句。同一目标在多成员行里只支持一次原子调用。保留原子更新、旧值、索引及影响结果的更新顺序。
+- `I.atomic_rmw(view, keys, value, kind="max", order="relaxed", in_bounds=True)` 使用同一索引合同和 i32 旧值返回规则。`kind` 接受 `add`、`exchange`、`max`、`min`、`and`、`or` 和 `xor`。`max`、`min` 是有符号 i32 比较，位操作保留 32 位位模式。`atomicSub` 的源语义包括同位宽回绕、旧值返回和竞争顺序。只有在当前源码的旧值用途、位宽和竞争条件都已证明，并且正式 DSL 的组合能保持这些语义时，编译器扩展才可选择相应表达。
+- `I.atomic_update(view, keys, lambda old: replacement, order="relaxed", in_bounds=True)` 对每个键以 CAS 重试提交替换值，返回成功更新前的旧值。索引和目标与 `I.atomic_cas` 相同。lambda 的可用表达式、旧值用途、无符号边界和底层位模式必须按当前源码核对。CUDA 的 `atomicInc`、`atomicDec` 需要先核对无符号边界、旧值用途和底层位模式。知识库不指定它们的固定 DSL 生成形式。编译器扩展根据当前 AST 和正式 DSL 能力选择表达，不能把一次样例的表达方案保存成规则。
 - 有序标量域的 `I.maximum_num` 接受两个 FP32 值。整数最大值可按源符号和位宽比较后选择原整数操作数，索引在归约和写回中保持整数类型。
 - 用 `I.f32(value)` 表达 FP32 常量。 `I.f16` 和 `I.bf16` 是类型标记。窄化使用 `I.cast(value, I.f16)` 或 `I.cast(value, I.bf16)`。
 - 有序标量路径的 `I.i64` 是类型标记，不能写成 `I.i64(...)`。由可验证的 index 值构建 i64 用 `I.cast(index_value, I.i64)`。若源效果只观察 i32 位模式，按实际运算证明低 32 位的等价性，使用执行器支持的同类型 i32 加法和乘法。只有在逐项证明符号和位宽后才可消去中间的宽化。
@@ -32,7 +34,7 @@
 - 有序标量路径支持 `i32` 和 `i64` 同位宽的加、减、乘及按位与、或、异或，也支持两种类型间的显式符号扩展与截断。混合操作数必须按源码的转换位置显式统一类型。
 - 对 `InOut` 的部分写回，将非单点的外层并行坐标直接保留在同一组地址轴上。对该视图的读写都须保留这些坐标，其余轴可由有界有序循环或局部表达式确定。单一并行成员允许有界部分写回。`Out` 仍须覆盖整个输出视图。
 - 混合精度成员表达式按 CUDA 节点的实际输出类型建模，保留每次显式拓宽和窄化。FP16 加法后转 FP32 应先保留 FP16 舍入，再拓宽给后续表达式。
-- 对已证明的 FP16 负无穷生成 `I.cast(-I.inf, I.f16)`。一般 FP16 取负使用 `I.cast(I.f32(-0.0) - I.cast(value, I.f32), I.f16)`，保留原操作的结果类型和零的符号。确认 AST 中取负的唯一直接实参，再应用这条规则。
+- FP16 负无穷和一般取负必须保留结果类型、舍入和零的符号。编译器扩展根据当前 AST 选择正式 DSL 中已存在且经过执行器支持的表达，知识库只要求核对这些语义，不保存固定生成句式。
 
 ## 标量执行器
 
@@ -45,3 +47,11 @@
 | 有符号坐标 | 用 `0 - index` 取负。只在实际读取分支内证明源下标边界，避免以无条件读取替代条件零填充。 |
 
 DSL 可选 CUDA 或原生 CPU 验证路径。原始 CUDA 在 GPU 上执行。
+
+## CUDA 标量 ABI 到 IntentDSL 的固定映射
+
+CUDA 的 `size_t`、`unsigned long`、`unsigned long long` 以及等宽无符号索引参数，必须按合同的实际位宽发射为正式 IntentDSL 的 `I.u64` 标量注解。`I.size_t`、`I.uint64`、`I.unsigned_long` 等名称不是正式 IntentDSL 类型，Agent 不得生成这些名称，也不应要求验证器为它们增加别名。CUDA 的 `int` 使用 `I.i32`，`float` 使用 `I.f32`。类型转换使用 `I.cast`，不能通过伪造类型名绕过 ABI 检查。
+
+### 多维原子地址
+
+线性地址、字节偏移和连续布局是 CUDA 前端的内部证明材料，不是公开 IntentDSL 原语。Agent 必须先把它们映射为正式的逻辑视图、键行和原子效果，再使用 `I.atomic_add`、`I.atomic_rmw` 或 `I.atomic_update`。若目标是多维视图而正式原语的逻辑索引合同无法保持同样的旧值、边界和并发语义，必须报告 `dsl_expression_obstacle`，不能生成 `I.atomic_rmw_at`，也不能增加只服务 CUDA 地址形式的 DSL 定义。

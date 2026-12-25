@@ -7,7 +7,7 @@ from ._cuda_ast import children, qual_type, walk, unwrap, index_values, callee, 
 from .cuda import member_axes
 from ._cuda_math import MATH
 
-STORAGE = {'double': 'f64', 'float': 'f32', 'int': 'i32', 'short': 'i16', 'long long': 'i64'}
+STORAGE = {'float': 'f32', 'int': 'i32', 'long long': 'i64'}
 
 def capture(parsed, context, registry):
     c = parsed['contract']; abi = c['parameters']

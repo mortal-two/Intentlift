@@ -358,7 +358,12 @@ def inputs(contract):
             n = math.prod(p['shape'])
             tag = p['dtype']
             dtype = STORAGE_DTYPES[tag]
-            if operation == 'exclusive_scan_i32':
+            if tag == 'f8e4m3fn':
+                # FP8 is transported as its exact one-byte encoding.  The
+                # formal DSL does not assign arithmetic semantics to this view.
+                value = np.resize(np.asarray([0x00, 0x01, 0x7F, 0x80, 0xFF], dtype=np.uint8), n)
+                value = np.roll(value, i)
+            elif operation == 'exclusive_scan_i32':
                 value = scan_i32_values(condition, n, p['shape'][-1], rng)
             elif tag in INTEGER_DTYPES:
                 value = integer_values(condition, n, i, rng, dtype)

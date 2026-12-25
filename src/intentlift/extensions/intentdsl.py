@@ -79,16 +79,6 @@ def emit(program, context, registry):
 
     def expr(node):
         op = node["op"]
-        if op == 'literal64':
-            from ._double_emit import literal
-            return literal(node['value'])
-        if op == 'neg64':
-            from ._double_emit import literal
-            return f"({literal(-0.0)} - {expr(node['args'][0])})"
-        if op == 'log64':
-            from ._double_emit import logarithm
-            value = expr(node['args'][0])
-            return logarithm(value, lines, indent, 'log64_' + str(len(lines)) + '_')
         if op == 'index_float':
             return f"I.cast({index_expr(node['polynomial'])}, I.f32)"
         if op == 'serial_affine_read':

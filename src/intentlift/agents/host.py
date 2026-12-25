@@ -83,10 +83,11 @@ TOOLS = [
                         'properties': {'path': TEXT, 'content': {'type': ['string', 'null']}},
                         'required': ['path', 'content'], 'additionalProperties': False}},
               'functional_basis': TEXT, 'preservation_analysis': TEXT}, ['files', 'functional_basis', 'preservation_analysis']),
-    function('edit_extensions', 'Edit existing candidate extension files as one change group using paths relative to extensions/. Each old_text must match exactly once. Actual changes trigger the same recompilation and validation as propose_changes. Provide the same functional_basis and preservation_analysis.',
+    function('edit_extensions', 'Edit existing candidate extension files as one change group using paths relative to extensions/. old_text must identify one occurrence, and occurrence is its one-based occurrence number. Use 1 for a unique match or the requested match when text repeats. Actual changes trigger the same recompilation and validation as propose_changes. Provide the same functional_basis and preservation_analysis.',
              {'edits': {'type': 'array', 'items': {'type': 'object', 'properties': {
-                         'path': TEXT, 'old_text': TEXT, 'new_text': TEXT},
-                         'required': ['path', 'old_text', 'new_text'], 'additionalProperties': False}},
+                         'path': TEXT, 'old_text': TEXT, 'new_text': TEXT,
+                         'occurrence': {'type': 'integer', 'minimum': 1}},
+                         'required': ['path', 'old_text', 'new_text', 'occurrence'], 'additionalProperties': False}},
               'functional_basis': TEXT, 'preservation_analysis': TEXT}, ['edits', 'functional_basis', 'preservation_analysis']),
     function('compile', 'Compile the current CUDA with candidate extensions. Returns attempt and DSL, or a preview and line count for large DSL. Use read_generated for the remaining source.'),
     function('read_generated', 'Read DSL generated in this session using its attempt and the location from the diagnostic. line and column start at 1.',
@@ -288,6 +289,36 @@ class AgentHost:
         require(not path.is_symlink(), 'extension symlink forbidden', 'boundary_required')
         return path
 
+    def _check_deletion_dependencies(self, deleted):
+        """Reject deletions that are still referenced by the candidate tree.
+
+        The Agent may remove genuinely unused helpers, but a successful compile
+        alone is not enough evidence for deleting a registered component. A
+        conservative token scan catches imports and pipeline references before
+        the files are removed. The normal compile and validation steps remain
+        the final check for dependencies that are expressed indirectly.
+        """
+        names = {Path(name).stem for name in deleted}
+        if not names:
+            return
+        pattern = re.compile(r"(?<![A-Za-z0-9_])(?:" + "|".join(
+            re.escape(name) for name in sorted(names, key=len, reverse=True)
+        ) + r")(?![A-Za-z0-9_])")
+        for path in sorted(self.candidate.iterdir()):
+            if not path.is_file() or path.name in deleted or path.suffix not in {'.py', '.json'}:
+                continue
+            try:
+                content = path.read_text()
+            except UnicodeDecodeError:
+                continue
+            match = pattern.search(content)
+            referenced = next((name for name in deleted
+                               if Path(name).stem == (match.group() if match else None)), None)
+            require(match is None,
+                    'cannot delete an extension still referenced by the candidate tree',
+                    'boundary_required', file=referenced,
+                    referenced_by=path.name)
+
     def propose_changes(self, files, functional_basis, preservation_analysis):
         require(self.needs_repair, "normal compilation needs no Agent modification", "boundary_required")
         require(functional_basis.strip() and preservation_analysis.strip(), 'generality and preservation explanations required', 'boundary_required')
@@ -313,6 +344,7 @@ class AgentHost:
                 require(isinstance(data, list) and data and all(isinstance(x, str) for x in data),
                         'invalid pipeline list', 'extension_invalid')
             staged[path.name] = content
+        self._check_deletion_dependencies({name for name, content in staged.items() if content is None})
         before = fingerprint(self.candidate)
         for name, content in staged.items():
             path = self.candidate / name
@@ -333,9 +365,18 @@ class AgentHost:
             require(path.is_file(), 'edit requires an existing candidate file', 'extension_invalid', file=path.name)
             content = staged[path.name] if path.name in staged else path.read_text()
             old = edit['old_text']
-            require(old and content.count(old) == 1, 'edit text must identify one occurrence',
-                    'extension_invalid', file=path.name)
-            staged[path.name] = content.replace(old, edit['new_text'], 1)
+            count = content.count(old) if old else 0
+            occurrence = edit.get('occurrence')
+            require(old and count and (count == 1 if occurrence is None else 1 <= occurrence <= count),
+                    'edit text must identify one occurrence or provide a valid occurrence number',
+                    'extension_invalid', file=path.name, occurrences=count)
+            if occurrence is None:
+                staged[path.name] = content.replace(old, edit['new_text'], 1)
+            else:
+                start = -1
+                for _ in range(occurrence):
+                    start = content.find(old, start + 1)
+                staged[path.name] = content[:start] + edit['new_text'] + content[start + len(old):]
         return self.propose_changes([{'path': name, 'content': content} for name, content in staged.items()],
                                     functional_basis, preservation_analysis)
 

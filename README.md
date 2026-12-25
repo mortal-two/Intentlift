@@ -21,6 +21,16 @@ Agent 可在 `extensions/frontend_ast.json` 补充 AST 声明类别、成员引�
 
 在自己的环境安装 `python -m pip install .` 后可直接调用 `intentlift`。从本仓库根目录运行的示例如下。
 
+安装后还会提供 `intentlift-nvcc` 兼容入口。它接收原始 nvcc 参数并默认转发给真实 nvcc。只有显式提供 `--intentlift-contract`，或在 CUDA 源文件旁放置同名的 `kernel.intent.json` sidecar 时，才进入 Intentlift。这样未登记的范围外 CUDA 工程可以继续使用原始构建命令，已登记的机器学习 Kernel 可以在不修改 CUDA 源码的情况下进入 Intentlift。
+
+```bash
+intentlift-nvcc kernel.cu -o kernel.o
+intentlift-nvcc --intentlift-contract kernel.intent.json --intentlift-output kernel.intent.py kernel.cu
+intentlift-nvcc --intentlift-contract kernel.intent.json --intentlift-output kernel.intent.json kernel.cu
+```
+
+`.intent.json` 是一个真实的运行时产物清单，它指向生成的 `.intent.py` 和后端名称。`intentlift-runtime` 可以读取这个清单并通过已安装的 Intent runtime 加载 Kernel。当前 wrapper 在 Intentlift 生成 IntentDSL 后，如果调用方要求 `.o`、`.so` 或其他二进制产物而后端没有真实产物适配器，会返回 `backend_artifact_unavailable`。它不会把 DSL 源码伪装成 nvcc 二进制，也不会静默回退到真实 nvcc。
+
 ```bash
 export PYTHONPATH="$PWD/src"
 export LIFT_PYTHON=/path/to/intentlift-env/bin/python

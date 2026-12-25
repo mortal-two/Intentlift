@@ -5,22 +5,37 @@ Integer vectors carry opaque float components, never integer arithmetic.
 import itertools
 import math
 import re
+from typing import Final
 from intentlift.core.errors import LiftError, require
 from ._dsl_emit import parallel_headers
 from ._cuda_ast import children, walk, qual_type, callee, callee_declaration, source_spelling, INDEX_OPERATORS, INDEX_COMPARE
 from . import simt_members
+
+# Clang uses several spellings for CUDA's 64-bit unsigned index type.  Keep
+# them in one shared set so declarations, arithmetic and casts agree.
+WIDE_UNSIGNED: Final = frozenset({
+    'size_t', 'unsigned long', 'unsigned long long',
+    'unsigned long int', 'long unsigned int', 'uint64_t',
+})
+INTEGER_TYPES: Final = frozenset({'int', 'unsigned int', 'bool', *WIDE_UNSIGNED})
 
 def need(ok,message,**details):
     require(ok,message,kind='capability_missing',**details)
 def ty(x):
     return ((x.get('type') or {}).get('desugaredQualType') or qual_type(x) or '').replace('__restrict','').removeprefix('const ').strip().removesuffix('const').strip()
 def lanes(t):
-    if t in {'float','int','unsigned int','unsigned long'}:return 1
-    if t in {'float2','unsigned long long'}:return 2
+    if t in {'float','int','unsigned int', *WIDE_UNSIGNED}:return 1
+    if t == 'float2':return 2
     if t=='float4':return 4
     if t=='ulonglong4':return 8
     m=re.fullmatch(r'float\[(\d+)\]',t)
     return int(m[1]) if m else 0
+
+def is_integer_type(t):
+    return t in INTEGER_TYPES
+
+def is_wide_unsigned(t):
+    return t in WIDE_UNSIGNED
 
 def capture_f32(parsed,context,registry,raw=False):
     c=parsed['contract'];abi=c['parameters'];fn=parsed['function']
@@ -33,13 +48,27 @@ def capture_f32(parsed,context,registry,raw=False):
             r=a.get('input_range')
             if not (ty(p)=='int' and a['dtype']=='i32' and a['mode']=='input' and a['shape']==[] and r and r[0]==r[1] and -(1<<31)<=r[0]<1<<31):return None
             continue
-        if a['dtype']!='f32':return None
-        if (ty(p)!='float *' or p.get('name')!=a['name'] or a['mode'] in {'output','inout'} and (qual_type(p) or '').startswith('const ') or not 1<=len(a['shape'])<=4 or any(type(z) is not int or z<=0 for z in a['shape'])):return None
+        if a['dtype']!='f32' and not (raw and a['dtype']=='i32' and a['mode'] in {'input', 'output'}):return None
+        if (ty(p)!=('int *' if a['dtype']=='i32' else 'float *') or p.get('name')!=a['name'] or a['mode'] in {'output','inout'} and (qual_type(p) or '').startswith('const ') or not (len(a['shape'])>=1 and (raw or len(a['shape'])<=4)) or any(type(z) is not int or z<=0 for z in a['shape'])):return None
     body=next((x for x in children(fn) if x.get('kind')=='CompoundStmt'),None)
     # Finite interpretation also applies to straight-line and guarded bodies.
     # Loops are one supported control construct, not a semantic prerequisite.
     if body is None:return None
-    if any(x.get('storageClass') or x.get('kind') in {'CUDADeviceAttr','CUDASharedAttr'} for x in walk(body)):return None
+    # Static shared arrays are modeled only in raw effect-DAG mode. Barriers
+    # must be unconditional top-level statements so every launched thread
+    # reaches exactly the same phase boundary.
+    shared_decls = {}
+    for stmt in children(body):
+        if stmt.get('kind') != 'DeclStmt': continue
+        for d in children(stmt):
+            attrs = [z for z in children(d) if z.get('kind') == 'CUDASharedAttr']
+            if attrs:
+                if not raw or len(outs) != 1 or d.get('storageClass') not in {None, 'static'} or len(children(d)) != 1 or not re.fullmatch(r'float\[\d+\]', ty(d)):
+                    return registry.decline('shared finite DAG requires uninitialized static f32 arrays and one target')
+                if not 0 < lanes(ty(d)) <= 4096: return None
+                shared_decls[d['id']] = d
+    allowed_attrs = {id(z) for d in shared_decls.values() for z in children(d)}
+    if any((x.get('storageClass') and x.get('id') not in shared_decls) or x.get('kind') in {'CUDADeviceAttr','CUDASharedAttr'} and id(x) not in allowed_attrs for x in walk(body)):return None
     # This executor models independent private memory only. A launch with
     # dynamic shared storage belongs to the block-synchronous lowering; do not
     # turn its applicability mismatch into a terminal proof-bound failure.
@@ -59,9 +88,10 @@ def capture_f32(parsed,context,registry,raw=False):
     def isp(v):return isinstance(v,tuple) and v[0]=='ptr'
     class ThreadReturn(Exception):
         pass
+    shared_memory = {}; shared_writers = {}; shared_readers = {}
     def run(bc,tc):
         env={key:ptr('parameter',key,0,'float *') for key in ids};memory={};counter=[0]
-        parameters={key:(abi[slot]['input_range'][0] if abi[slot].get('kind')=='scalar' else ptr('global',slot,0,'float')) for key,slot in ids.items()}
+        parameters={key:(abi[slot]['input_range'][0] if abi[slot].get('kind')=='scalar' else ptr('global',slot,0,'int' if abi[slot]['dtype']=='i32' else 'float')) for key,slot in ids.items()}
         latest={}
         dynamic_depth=[0];call_stack=[]
         launch={'blockIdx':bc,'threadIdx':tc,'blockDim':tuple(block),'gridDim':tuple(grid)}
@@ -72,7 +102,11 @@ def capture_f32(parsed,context,registry,raw=False):
             v=value(x);need(type(v) in {int,bool},'f32 schedule depends on floating data',node_kind=x.get('kind'))
             return v
         def checked(v,t):
-            need(t in {'int','unsigned int','unsigned long','bool'} and (type(v) is bool if t=='bool' else 0<=v<(1<<(64 if t=='unsigned long' else 32)) if t.startswith('unsigned ') else -(1<<31)<=v<1<<31),'integer control overflow or unsupported type',dtype=t,actual=v)
+            need(is_integer_type(t) and (type(v) is bool if t=='bool' else
+                0 <= v < (1 << 64) if is_wide_unsigned(t) else
+                0 <= v < (1 << 32) if t == 'unsigned int' else
+                -(1 << 31) <= v < (1 << 31)),
+                'integer control overflow or unsupported type', dtype=t, actual=v)
             return v
         def location(x):
             k=x.get('kind');cs=children(x);t=ty(x)
@@ -100,13 +134,22 @@ def capture_f32(parsed,context,registry,raw=False):
                 return memory[p[2]][0]
             need(isp(p) and lanes(p[4])>0,'unsupported storage read');_,space,key,off,t=p;w=lanes(t)
             if space=='global':
-                need(abi[key]['mode'] in {'input','inout'} and 0<=off and off+w<=math.prod(abi[key]['shape']),'global read effect or bounds',slot=key,address=off,lanes=w)
-                if abi[key]['mode']=='inout':
+                need(0<=off and off+w<=math.prod(abi[key]['shape']), 'global read bounds',slot=key,address=off,lanes=w)
+                need(abi[key]['mode'] in {'input','inout'} or raw and abi[key]['mode']=='output' and all((key,address) in latest for address in range(off,off+w)), 'global read effect or uninitialized Out read',slot=key,address=off)
+                if abi[key]['mode'] in {'inout','output'}:
                     for address in range(off,off+w):
                         marker=(key,address) if raw else address
                         need(marker not in writes or raw and owners[marker]==(bc,tc),'InOut read must have its unique CUDA owner',address=address)
                         readers.setdefault(marker,set()).add((bc,tc))
                 vs=[latest[(key,off+i)] if raw and (key,off+i) in latest else node('read',key,off+i) for i in range(w)]
+            elif space=='shared':
+                need(key in shared_memory and 0<=off and off+w<=len(shared_memory[key]),'shared read bounds',address=off,lanes=w)
+                for address in range(off,off+w):
+                    marker=(key,address)
+                    need(marker not in shared_writers or shared_writers[marker]==tc,'shared cross-thread read requires a barrier',address=address)
+                    shared_readers.setdefault(marker,set()).add(tc)
+                vs=shared_memory[key][off:off+w]
+                need(all(v is not None for v in vs),'uninitialized shared component',address=off)
             else:
                 need(key in memory and 0<=off and off+w<=len(memory[key]),'private read bounds',address=off,lanes=w);vs=memory[key][off:off+w]
                 need(all(v is not None for v in vs),'uninitialized private component',address=off)
@@ -123,11 +166,20 @@ def capture_f32(parsed,context,registry,raw=False):
             need(w>0 and len(vs)==w,'store component arity',dtype=t,actual=len(vs))
             if space=='local':
                 need(key in memory and 0<=off and off+w<=len(memory[key]),'private write bounds',address=off);memory[key][off:off+w]=vs
+            elif space=='shared':
+                need(key in shared_memory and 0<=off and off+w<=len(shared_memory[key]),'shared write bounds',address=off)
+                need(all(isv(z) for z in vs),'shared storage requires f32 DAG values')
+                for address in range(off,off+w):
+                    marker=(key,address)
+                    need(marker not in shared_writers or shared_writers[marker]==tc,'multiple shared writers without barrier',address=address)
+                    need(shared_readers.get(marker,set()) <= {tc},'shared write races with another reader',address=address)
+                    shared_writers[marker]=tc
+                shared_memory[key][off:off+w]=vs
             else:
                 need((key in outs if raw else key==out) and 0<=off and off+w<=math.prod(abi[key]['shape']) and all(isv(z) for z in vs),'global store effect/type/bounds',slot=key,address=off)
                 for i,z in enumerate(vs):
                     marker=(key,off+i) if raw else off+i
-                    need(marker not in writes,'multiple global store owners',address=off+i,block=bc,thread=tc);writes[marker]=z[1];owners[marker]=(bc,tc);latest[(key,off+i)]=z
+                    need(marker not in writes or raw and owners[marker]==(bc,tc),'multiple global store owners',address=off+i,block=bc,thread=tc);writes[marker]=z[1];owners[marker]=(bc,tc);latest[(key,off+i)]=z
         def value(x):
             k=x.get('kind');cs=children(x);t=ty(x)
             if k in {'ParenExpr','ExprWithCleanups','MaterializeTemporaryExpr','CXXBindTemporaryExpr','ConstantExpr'}:
@@ -146,17 +198,28 @@ def capture_f32(parsed,context,registry,raw=False):
                          'pointer truth requires a non-null ABI view')
                     return True
                 if ck=='IntegralToBoolean':
-                    need(t=='bool' and s in {'int','unsigned int','unsigned long','bool'} and type(v) in {int,bool},'unsupported integral predicate conversion',source_type=s,result_type=t)
+                    need(t=='bool' and is_integer_type(s) and type(v) in {int,bool},'unsupported integral predicate conversion',source_type=s,result_type=t)
                     return v != 0
                 if ck=='IntegralToFloating':
-                    need(t=='float' and s in {'int','unsigned int','unsigned long'} and type(v) is int and abs(v)<=2**24,'unsupported exact integer to f32 conversion',source_type=s,result_type=t)
+                    need(t=='float' and is_integer_type(s) and s != 'bool' and type(v) is int and abs(v)<=2**24,'unsupported exact integer to f32 conversion',source_type=s,result_type=t)
                     return node('literal',float(v))
                 if ck=='IntegralCast':
-                    need(type(v) in {int,bool} and t in {'int','unsigned int','unsigned long'},'unsupported integral cast',source_type=s,result_type=t);return checked(int(v)%(1<<(64 if t=='unsigned long' else 32)) if t.startswith('unsigned ') else int(v),t)
+                    need(type(v) in {int,bool} and is_integer_type(t),'unsupported integral cast',source_type=s,result_type=t);return checked(int(v),t)
                 if ck=='BitCast':
                     need(isp(v) and s.endswith(' *') and t.endswith(' *') and 'unsigned long *' not in {s,t} and lanes(v[4])>0 and (lanes(t[:-2])>0 or t=='void *'),'unsupported transport pointer cast',source_type=s,result_type=t)
                     target=t[:-2];w=lanes(target);need(not w or v[3]%(4 if target=='float4' else min(w,2))==0,'misaligned transport pointer');return ptr(v[1],v[2],v[3],target)
                 need(False,'unsupported f32 conversion',cast_kind=ck,source_type=s,result_type=t)
+            if k=='ConditionalOperator':
+                need(len(cs)==3 and t in {'float','int'} and all(ty(z)==t for z in cs[1:]),'typed conditional arity')
+                pred=value(cs[0])
+                if type(pred) in {int,bool}:return value(cs[1] if pred else cs[2])
+                need(isv(pred) and nodes[pred[1]][0]=='compare','conditional requires predicate')
+                a=value(cs[1]);b=value(cs[2])
+                if t=='int':
+                    if type(a) is int:a=node('int_literal',checked(a,t))
+                    if type(b) is int:b=node('int_literal',checked(b,t))
+                need(isv(a) and isv(b),'conditional typed values')
+                return node('select',pred[1],a[1],b[1])
             if k=='IntegerLiteral':return checked(int(x['value']),t)
             if k=='FloatingLiteral':
                 need(t=='float' and math.isfinite(float(x['value'])),'unsupported floating literal',dtype=t);return node('literal',float(x['value']))
@@ -171,6 +234,8 @@ def capture_f32(parsed,context,registry,raw=False):
             if k in {'ArraySubscriptExpr','MemberExpr'}:return load(location(x))
             if k=='UnaryOperator':
                 op=x.get('opcode')
+                if op in {'+','-'} and is_integer_type(t) and t != 'bool':
+                    a=integer(value(cs[0]));return checked(a if op=='+' else -a,t)
                 if op=='&':return location(cs[0])
                 if op=='*':return load(location(x))
                 if op=='-' and t=='float':
@@ -185,15 +250,24 @@ def capture_f32(parsed,context,registry,raw=False):
                     need(t=='bool' and all(ty(z)=='bool' for z in cs) and type(a) is bool,'logical control requires concrete boolean operands')
                     if op=='&&' and not a:return False
                     if op=='||' and a:return True
-                    b=value(cs[1]);need(type(b) is bool,'logical control requires concrete boolean RHS');return b
+                    b=value(cs[1]);need(type(b) is bool or isv(b) and nodes[b[1]][0]=='compare','logical RHS requires boolean or comparison');return b
                 b=value(cs[1])
                 if isp(a):
                     need(op in {'+','-'} and type(b) is int and lanes(a[4])>0 and t.endswith(' *'),'unsupported pointer arithmetic');return ptr(a[1],a[2],a[3]+(b if op=='+' else -b)*lanes(a[4]),a[4])
                 if type(a) in {int,bool} and type(b) in {int,bool}:
                     if op in INDEX_COMPARE:return INDEX_COMPARE[op](a,b)
                     if op=='/':
-                        need(a>=0 and b>0,'undefined integer division');return checked(a//b,t)
-                    need(op in INDEX_OPERATORS,'unsupported integer operation',opcode=op);need(op not in {'/','%'} or a>=0 and b>0,'undefined integer division');need(op not in {'<<','>>'} or a>=0 and 0<=b<(64 if ty(cs[0])=='unsigned long' else 32),'undefined integer shift');return checked(INDEX_OPERATORS[op](a,b),t)
+                        need(b!=0 and not (t=='int' and a==-(1<<31) and b==-1),'undefined integer division')
+                        q=abs(a)//abs(b);return checked(-q if (a<0)!=(b<0) else q,t)
+                    need(op in INDEX_OPERATORS,'unsupported integer operation',opcode=op);need(op not in {'/','%'} or a>=0 and b>0,'undefined integer division');need(op not in {'<<','>>'} or a>=0 and 0<=b<(64 if is_wide_unsigned(ty(cs[0])) else 32),'undefined integer shift');return checked(INDEX_OPERATORS[op](a,b),t)
+                if raw and t=='bool' and op in INDEX_COMPARE and all(ty(z)=='int' for z in cs):
+                    # Concrete schedule integers become typed leaves only at
+                    # the comparison boundary; loaded i32 data never controls
+                    # an address, loop count, or launch specialization.
+                    if type(a) is int:a=node('int_literal',checked(a,'int'))
+                    if type(b) is int:b=node('int_literal',checked(b,'int'))
+                    need(isv(a) and isv(b),'integer comparison requires typed values')
+                    return node('compare',op,a[1],b[1])
                 if t=='bool' and op in INDEX_COMPARE and all(ty(z)=='float' for z in cs) and isv(a) and isv(b):
                     return node('compare',op,a[1],b[1])
                 need(t=='float' and all(ty(z)=='float' for z in cs) and isv(a) and isv(b) and op in {'+','-','*','/'},'unsupported f32 arithmetic',opcode=op,operand_types=[ty(z) for z in cs]);return node('binary',op,a[1],b[1])
@@ -204,7 +278,7 @@ def capture_f32(parsed,context,registry,raw=False):
                     helper=functions[key]
                     formals=[z for z in children(helper) if z.get('kind')=='ParmVarDecl']
                     bodies=[z for z in children(helper) if z.get('kind')=='CompoundStmt']
-                    scalar={'int','unsigned int','unsigned long','float'}
+                    scalar={'int','unsigned int',*WIDE_UNSIGNED,'float'}
                     need(key not in call_stack and len(call_stack)<32 and t in scalar and len(bodies)==1 and len(args)==len(formals) and all(ty(p)==ty(a) and ty(p) in scalar for p,a in zip(formals,args)),'unsupported expression helper signature',declaration=key)
                     stmts=children(bodies[0])
                     need(len(stmts)==1 and stmts[0].get('kind')=='ReturnStmt' and len(children(stmts[0]))==1 and ty(children(stmts[0])[0])==t,'expression helper requires a single typed return',declaration=key)
@@ -222,11 +296,26 @@ def capture_f32(parsed,context,registry,raw=False):
                     finally:
                         call_stack.pop();env.clear();env.update(old_env)
                         for slot in slots:del memory[slot]
+                if name=='__builtin_inff':
+                    need(sig in {'float () noexcept','float ()'} and t=='float' and not args and key not in functions,'unsupported infinity declaration')
+                    return node('infinity')
                 if name=='fmaf':
                     need(sig=='float (float, float, float)' and t=='float' and len(args)==3 and all(ty(a)=='float' for a in args) and d.get('id') not in parsed.get('device_functions',{}),'unsupported f32 fused multiply-add signature',signature=sig)
                     vs=[value(a) for a in args];need(all(isv(a) for a in vs),'fma operands must be f32')
                     return node('fma',*(a[1] for a in vs))
                 if name in {'min','fminf','max','fmaxf'}:
+                    # The Darknet-style coordinate bounds commonly use the
+                    # integer CUDA overload of min/max.  These operands are
+                    # schedule values (not data), so retain the exact integer
+                    # operation before considering the f32 overloads.
+                    if name in {'min','max'} and is_integer_type(t) and t != 'bool':
+                        need(sig in {'int (int, int)', 'unsigned int (unsigned int, unsigned int)',
+                                     *{f'{wide} ({wide}, {wide})' for wide in WIDE_UNSIGNED}}
+                             and len(args)==2 and all(ty(a)==t for a in args)
+                             and d.get('id') not in parsed.get('device_functions',{}),
+                             'unsupported integer extremum signature',signature=sig)
+                        a=integer(args[0]); b=integer(args[1])
+                        return checked(min(a,b) if name=='min' else max(a,b), t)
                     need(sig in ({'float (const float, const float)'} if name in {'min','max'} else {'float (float, float)'}) and t=='float' and len(args)==2 and all(ty(a)=='float' for a in args) and d.get('id') not in parsed.get('device_functions',{}),'unsupported f32 extremum signature',signature=sig)
                     vs=[value(a) for a in args];need(all(isv(a) for a in vs),'extremum operands must be f32')
                     if name in {'min','fminf'}:
@@ -273,6 +362,9 @@ def capture_f32(parsed,context,registry,raw=False):
                 stmts=[z for z in cs if not (z.get('kind') or '').endswith('Attr')];need(len(stmts)==1,'unsupported statement attribute');statement(stmts[0]);return
             if k=='DeclStmt':
                 for d in cs:
+                    if d.get('id') in shared_decls:
+                        env[d['id']]=ptr('shared',d['id'],0,ty(d))
+                        continue
                     t=ty(d);w=1 if t.endswith(' *') and lanes(t[:-2])>0 else lanes(t);need(d.get('kind')=='VarDecl' and not d.get('storageClass') and 0<w<=4096 and len(children(d))<=1,'unsupported automatic storage',dtype=t)
                     env[d['id']]=ptr('local',d['id'],0,t);memory[d['id']]=[None]*w
                     if children(d):store(env[d['id']],value(children(d)[0]))
@@ -291,21 +383,43 @@ def capture_f32(parsed,context,registry,raw=False):
                 need(not cs,'non-void kernel return');raise ThreadReturn()
             if k=='CompoundAssignOperator':
                 if len(cs)==2 and ty(cs[0])=='float *':
-                    need(ty(x)=='float *' and x.get('opcode') in {'+=','-='} and ty(cs[1]) in {'int','unsigned int','unsigned long'},'unsupported pointer compound update')
+                    need(ty(x)=='float *' and x.get('opcode') in {'+=','-='} and is_integer_type(ty(cs[1])) and ty(cs[1]) != 'bool','unsupported pointer compound update')
                     p=location(cs[0]);a=load(p);b=integer(cs[1]);need(isp(a) and a[4]=='float','pointer update pointee type')
                     offset=a[3]+(b if x['opcode']=='+=' else -b)
-                    need(0<=offset<=math.prod(abi[a[2]]['shape']),'pointer update outside allocation',address=offset)
+                    # CUDA permits a guarded member access to be formed from a
+                    # pointer whose intermediate offset is outside the view;
+                    # the actual dereference is checked below. Keep arithmetic
+                    # finite and defer allocation bounds to load().
+                    need(-(1 << 31) <= offset <= (1 << 31) - 1,
+                         'pointer update offset overflows i32', address=offset)
                     store(p,ptr(a[1],a[2],offset,a[4]));return
                 if len(cs)==2 and ty(cs[0])==ty(cs[1])=='float' and x.get('opcode') in {'+=','-=','*=','/='}:
                     need(ty(x)=='float' and x.get('computeLHSType',{}).get('qualType')=='float' and x.get('computeResultType',{}).get('qualType')=='float','unsupported compound f32 computation type')
                     p=location(cs[0]);a=load(p);b=value(cs[1]);need(isv(a) and isv(b),'compound f32 operands');store(p,node('binary',x['opcode'][0],a[1],b[1]));return
-                need(len(cs)==2 and x.get('opcode') in {'+=','-='} and ty(cs[0]) in {'int','unsigned int','unsigned long'} and ty(cs[1])==ty(cs[0]),'unsupported integer compound update')
-                p=location(cs[0]);a=integer(cs[0]);b=integer(cs[1]);store(p,checked(a+b if x['opcode']=='+=' else a-b,ty(cs[0])));return
+                need(len(cs)==2 and x.get('opcode') in {'+=','-=','*=','/=','%='} and is_integer_type(ty(cs[0])) and ty(cs[0]) != 'bool' and ty(cs[1]) == ty(cs[0]),'unsupported integer compound update')
+                p=location(cs[0]);a=integer(cs[0]);b=integer(cs[1])
+                compute=x.get('computeResultType',{}).get('qualType')
+                lhs_compute=x.get('computeLHSType',{}).get('qualType')
+                need(compute in INTEGER_TYPES and compute != 'bool' and lhs_compute==compute,'unsupported integer compound computation type')
+                # Restrict mixed signedness to values represented identically
+                # in both types, including the result checked below.
+                a=checked(a,compute);b=checked(b,compute)
+                if x['opcode'] in {'/=','%='}:
+                    need(a >= 0 and b > 0, 'integer compound division requires nonnegative dividend and positive divisor')
+                    result = a // b if x['opcode'] == '/=' else a % b
+                elif x['opcode'] == '+=': result = a + b
+                elif x['opcode'] == '-=': result = a - b
+                else: result = a * b
+                store(p,checked(checked(result,compute),ty(cs[0])));return
             if k=='BinaryOperator' and x.get('opcode')=='=':store(location(cs[0]),value(cs[1]));return
             if k=='UnaryOperator' and x.get('opcode') in {'++','--'}:
-                need(len(cs)==1 and ty(cs[0]) in {'int','unsigned int','unsigned long'},'unsupported loop update');store(location(cs[0]),checked(integer(cs[0])+(1 if x['opcode']=='++' else -1),ty(cs[0])));return
+                need(len(cs)==1 and is_integer_type(ty(cs[0])) and ty(cs[0]) != 'bool','unsupported loop update')
+                store(location(cs[0]), checked(integer(value(cs[0])) + (1 if x['opcode']=='++' else -1), ty(cs[0])))
+                return
             if k=='ForStmt':
-                need(len(cs)==5 and not cs[1].get('kind'),'unsupported for control layout');statement(cs[0]);count=0
+                need(len(cs)==5 and not cs[1].get('kind'),'unsupported for control layout')
+                if cs[0].get('kind'):statement(cs[0])
+                count=0
                 while integer(cs[2]):
                     count+=1;need(count<=4096,'finite for iteration bound');statement(cs[4]);statement(cs[3])
                 return
@@ -353,7 +467,7 @@ def capture_f32(parsed,context,registry,raw=False):
                 functions=parsed.get('device_functions',{})
                 if key in functions:
                     fn=functions[key];ps2=[z for z in children(fn) if z.get('kind')=='ParmVarDecl'];bs=[z for z in children(fn) if z.get('kind')=='CompoundStmt']
-                    need(key not in call_stack and len(call_stack)<32 and ty(x)=='void' and len(bs)==1 and len(args)==len(ps2) and all(ty(p)==ty(a) and ty(p) in {'float *','int','unsigned int','unsigned long','float'} for p,a in zip(ps2,args)),'unsupported void helper signature',declaration=key)
+                    need(key not in call_stack and len(call_stack)<32 and ty(x)=='void' and len(bs)==1 and len(args)==len(ps2) and all(ty(p)==ty(a) and (ty(p) in {'float *','float'} or is_integer_type(ty(p))) for p,a in zip(ps2,args)),'unsupported void helper signature',declaration=key)
                     need(not any(z.get('storageClass') or z.get('kind') in {'CUDADeviceAttr','CUDASharedAttr'} for z in walk(bs[0])),'helper requires private automatic storage')
                     vs=[value(a) for a in args];old_env=dict(env);old_mem=dict(memory)
                     env.clear();call_stack.append(key)
@@ -373,11 +487,25 @@ def capture_f32(parsed,context,registry,raw=False):
                 p=value(args[0]);v=value(args[1]);need(isp(p) and p[1]=='global' and p[4]=='void' and p[3]%8==0,'unaligned packed store');store(ptr(p[1],p[2],p[3],'ulonglong4'),v);return
             need(False,'unsupported finite f32 statement',node_kind=k)
         try:
-            statement(body)
+            for stmt in children(body):
+                if shared_decls and stmt.get('kind')=='CallExpr':
+                    ref,args=callee(stmt); d=callee_declaration(ref)
+                    if d.get('name')=='__syncthreads':
+                        need(not args and qual_type(d)=='void ()' and d.get('id') not in parsed.get('device_functions',{}),'unsupported barrier signature')
+                        yield 'barrier'
+                        continue
+                statement(stmt)
         except ThreadReturn:
             pass
     for bc in itertools.product(*(range(z) for z in grid)):
-        for tc in itertools.product(*(range(z) for z in block)):run(bc,tc)
+        shared_memory.clear(); shared_memory.update({key:[None]*lanes(ty(d)) for key,d in shared_decls.items()})
+        shared_writers.clear(); shared_readers.clear()
+        threads=[run(bc,tc) for tc in itertools.product(*(range(z) for z in block))]
+        while True:
+            states=[next(thread,'done') for thread in threads]
+            if all(state=='done' for state in states): break
+            need(all(state=='barrier' for state in states),'divergent block barrier or early return')
+            shared_writers.clear(); shared_readers.clear()
     if raw:
         need(len(nodes)<=8192,'private effect DAG budget')
         for slot in outs:

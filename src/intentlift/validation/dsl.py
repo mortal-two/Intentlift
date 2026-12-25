@@ -156,7 +156,7 @@ def ordered_accumulator(body, namespace, views, coordinates, widths, output_shap
 
 
 def lower(source, contract, scalar=False, cpu=False):
-    from .indexed_atomics import IndexedAtomics, atomic_name
+    from .indexed_atomics import IndexedAtomics, atomic_name, private_atomic_name
     from .ordered import OrderedKernel
 
     try:
@@ -207,8 +207,15 @@ def lower(source, contract, scalar=False, cpu=False):
         shapes.append(tuple(parameter['shape']))
     native_layout = any(p['kind'] == 'scalar' or 'strides' in p for p in contract['parameters'])
     require(not native_layout or scalar or cpu, 'explicit ABI uses native lowering', 'bench_unsupported')
+    private_ops = [private_atomic_name(node, namespace) for node in ast.walk(fn)]
+    private_ops = [name for name in private_ops if name]
+    require(not private_ops,
+            f'backend-specific {private_ops[0]} is not a public IntentDSL primitive',
+            'dsl_expression_obstacle')
     if any(atomic_name(node, namespace) for node in ast.walk(fn)):
-        require(not native_layout, 'indexed atomics require dense pointer arguments', 'bench_unsupported')
+        require(all(p['kind'] == 'scalar' or ('strides' not in p and p.get('offset', 0) == 0)
+                    for p in contract['parameters']),
+                'indexed atomics require dense pointer arguments', 'bench_unsupported')
         require(scalar or cpu, 'indexed atomics use the native executor', 'bench_unsupported')
         views = {name: contract['parameters'][i] for name, i in names.items()}
         return IndexedAtomics(fn, namespace, views, cpu).lower()

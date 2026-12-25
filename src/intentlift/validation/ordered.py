@@ -9,9 +9,10 @@ from .errors import require
 from .math_ops import MATH_OPERATIONS, call_location, check_math_call
 
 
-TYPES = {'f16': '__half', 'bf16': '__nv_bfloat16', 'f32': 'float', 'f64': 'double',
-         'i8': 'int8_t', 'u8': 'uint8_t', 'i16': 'int16_t', 'i32': 'int',
-         'i64': 'int64_t', 'u64': 'uint64_t', 'index': 'int', 'bool': 'bool'}
+TYPES = {'f16': '__half', 'bf16': '__nv_bfloat16', 'f32': 'float',
+         'i8': 'int8_t', 'u8': 'uint8_t', 'i32': 'int',
+         'i64': 'int64_t', 'u64': 'uint64_t', 'f8e4m3fn': 'uint8_t',
+         'index': 'int', 'bool': 'bool'}
 UNSIGNED_TYPES = {'i32': 'unsigned', 'i64': 'uint64_t'}
 BINARY = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*', ast.Div: '/',
           ast.FloorDiv: '//', ast.Mod: '%',
@@ -22,14 +23,13 @@ INDEX_MIN, INDEX_MAX = -(1 << 31), (1 << 31) - 1
 COMPARE = {ast.Lt: '<', ast.LtE: '<=', ast.Gt: '>', ast.GtE: '>=', ast.Eq: '==', ast.NotEq: '!='}
 FLOAT_CASTS = {('f16', 'f32'): '__half2float', ('f32', 'f16'): '__float2half_rn',
                ('bf16', 'f32'): '__bfloat162float', ('f32', 'bf16'): '__float2bfloat16_rn'}
-NATIVE_CASTS = {('f32', 'f64'), ('f64', 'f32'), ('index', 'i32'), ('index', 'i64'),
+NATIVE_CASTS = {('index', 'i32'), ('index', 'i64'),
                 ('i32', 'i64'), ('i64', 'i32'),
                 ('i8', 'i32'), ('u8', 'i32'), ('index', 'f32'), ('i32', 'f32'), ('i64', 'f32')}
-CUDA_BITCASTS = {('f32', 'i32'): '__float_as_int', ('i32', 'f32'): '__int_as_float',
-                 ('f64', 'i64'): '__double_as_longlong', ('i64', 'f64'): '__longlong_as_double'}
+CUDA_BITCASTS = {('f32', 'i32'): '__float_as_int', ('i32', 'f32'): '__int_as_float'}
 INTEGER_LIMITS = {'index': (INDEX_MIN, INDEX_MAX), 'i32': (INDEX_MIN, INDEX_MAX),
                   'i64': (-(1 << 63), (1 << 63) - 1)}
-FLOAT_ARITHMETIC = {'f32', 'f64'}
+FLOAT_ARITHMETIC = {'f32'}
 
 
 def signed_division_bounds(operation, lhs, rhs, minimum, **details):
@@ -659,8 +659,6 @@ class OrderedKernel:
                 wide = [FLOAT_CASTS[(dtype, 'f32')] + '(' + arg + ')' for arg in args]
                 narrowed = FLOAT_CASTS[('f32', dtype)]
                 code = f'{narrowed}(__fdiv_rn({wide[0]}, {wide[1]}))'
-            elif name == 'fdiv' and dtype == 'f64':
-                code = f'({args[0]} / {args[1]})'
             else:
                 code = f"{operation.native}({', '.join(args)})"
             return self.flush(code, result_type, output_mode)

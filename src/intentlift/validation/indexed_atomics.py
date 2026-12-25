@@ -1,4 +1,9 @@
-"""Execute the formal row-oriented i32 indexed atomics independently."""
+"""Execute the formal row-oriented indexed atomics independently.
+
+The public contract currently permits ``atomic_add`` for both i32 and f32.
+The other indexed atomic operations remain i32-only until their public DSL
+contracts are expanded separately.
+"""
 import ast
 from dataclasses import dataclass
 
@@ -25,8 +30,22 @@ RMW_OPERATIONS = {
 }
 
 HOST_ATOMICS = """\
+#include <stdint.h>
 static inline int lift_atomic_add(int *ptr, int value) {
     return __atomic_fetch_add(ptr, value, __ATOMIC_RELAXED);
+}
+static inline float lift_atomic_add_f32(float *ptr, float value) {
+    union { uint32_t bits; float value; } expected, desired;
+    expected.bits = __atomic_load_n(reinterpret_cast<uint32_t *>(ptr), __ATOMIC_RELAXED);
+    for (;;) {
+        desired.value = expected.value + value;
+        uint32_t expected_bits = expected.bits;
+        if (__atomic_compare_exchange_n(reinterpret_cast<uint32_t *>(ptr), &expected_bits,
+                                        desired.bits, false,
+                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            return expected.value;
+        expected.bits = expected_bits;
+    }
 }
 static inline int lift_atomic_exchange(int *ptr, int value) {
     return __atomic_exchange_n(ptr, value, __ATOMIC_RELAXED);
@@ -61,11 +80,21 @@ def atomic_name(node, namespace):
     return None
 
 
+def private_atomic_name(node, namespace):
+    """Recognize backend lowering spellings without treating them as DSL APIs."""
+    if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name) and node.func.value.id == namespace
+            and node.func.attr.endswith('_at')):
+        return node.func.attr
+    return None
+
+
 @dataclass(frozen=True)
 class Member:
     code: str
     row: bool
     bounds: tuple | None = None
+    dtype: str | None = None
 
 
 class IndexedAtomics:
@@ -80,23 +109,68 @@ class IndexedAtomics:
         self.start(function)
 
     def start(self, function):
-        require(len(function.body) == 1, 'atomics require one parallel row domain', 'bench_unsupported')
-        loop = function.body[0]
-        require(isinstance(loop, ast.For) and isinstance(loop.target, ast.Name) and self.call(loop.iter, 'parallel', 1)
-                and not loop.orelse, 'atomics require one parallel row domain', 'bench_unsupported')
-        reference = view_dimension(loop.iter.args[0])
-        require(reference is not None and reference[0] in self.views and reference[1] == 0,
+        # A composed CUDA effect program may publish independent views in
+        # separate row-domain loops. They share one logical launch domain and
+        # can be lowered into one ordered member loop without losing the
+        # source statement order.
+        loops = [node for node in function.body
+                 if isinstance(node, ast.For) and isinstance(node.target, ast.Name)
+                 and self.call(node.iter, 'parallel', 1) and not node.orelse]
+        require(loops and len(loops) == len(function.body),
+                'atomics require one or more parallel row domains', 'bench_unsupported')
+        references = [view_dimension(loop.iter.args[0]) for loop in loops]
+        require(all(ref is not None and ref[0] in self.views and ref[1] == 0 for ref in references),
                 'atomic row owner must be a rank-two view', 'bench_unsupported')
-        self.owner = reference[0]
-        self.row_name = loop.target.id
+        self.owner = references[0][0]
         self.shape = self.views[self.owner]['shape']
-        require(len(self.shape) == 2 and self.shape[0] * self.shape[1] < (1 << 31)
-                and self.row_name not in {*self.views, self.namespace}
-                and all(p['dtype'] == 'i32' for p in self.views.values()),
-                'atomic executor requires bounded i32 views and a rank-two owner', 'bench_unsupported')
-        for stmt in loop.body:
+        pointer_views = [view for view in self.views.values() if view.get('kind') == 'pointer']
+        require(len(self.shape) >= 2 and __import__('math').prod(self.shape) < (1 << 31)
+                and all(self.views[ref[0]]['shape'] == self.shape for ref in references)
+                and all(loop.target.id not in {*self.views, self.namespace} for loop in loops)
+                and all(p.get('dtype') in {'i32', 'f32'} for p in pointer_views),
+                'atomic executor requires bounded i32/f32 views and a shared rank-two-or-higher owner',
+                'bench_unsupported')
+        for loop in loops:
+            self.row_name = loop.target.id
+            self.process_statements(loop.body)
+
+    def process_statements(self, statements):
+        for stmt in statements:
+            private_call = None
+            if isinstance(stmt, ast.Expr):
+                private_call = private_atomic_name(stmt.value, self.namespace)
+            elif isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                private_call = private_atomic_name(stmt.value, self.namespace)
+            if private_call:
+                raise LiftError(
+                    'dsl_expression_obstacle',
+                    f'backend-specific {private_call} is not a public IntentDSL primitive',
+                    line=stmt.lineno,
+                )
+            if isinstance(stmt, ast.If):
+                require(not stmt.orelse or all(isinstance(node, (ast.Assign, ast.Expr)) for node in stmt.orelse),
+                        'conditional atomic effects require simple branches', 'bench_unsupported', line=stmt.lineno)
+                predicate = self.member(stmt.test)
+                require(not predicate.row, 'conditional atomic predicate must be scalar',
+                        'generated_program_invalid', line=stmt.lineno)
+                self.lines.append(f'if ({predicate.code}) {{')
+                self.process_statements(stmt.body)
+                if stmt.orelse:
+                    self.lines.append('} else {')
+                    self.process_statements(stmt.orelse)
+                self.lines.append('}')
+                continue
             if isinstance(stmt, ast.Expr) and atomic_name(stmt.value, self.namespace):
                 self.atomic(stmt.value)
+                continue
+            if isinstance(stmt, ast.AugAssign):
+                view = self.row_view(stmt.target, 'input')
+                value = self.member(stmt.value)
+                require(not value.row and isinstance(stmt.op, (ast.Add, ast.Sub, ast.Mult)),
+                        'unsupported indexed compound assignment', 'bench_unsupported', line=stmt.lineno)
+                symbol = {ast.Add: '+', ast.Sub: '-', ast.Mult: '*'}[type(stmt.op)]
+                self.outputs.add(view['position'])
+                self.lines.append(f'p{view["position"]}[linear] = p{view["position"]}[linear] {symbol} {value.code};')
                 continue
             require(isinstance(stmt, ast.Assign) and len(stmt.targets) == 1,
                     'unsupported indexed atomic statement', 'bench_unsupported', line=stmt.lineno)
@@ -107,8 +181,9 @@ class IndexedAtomics:
                 require(target.id not in {*self.views, self.namespace, self.row_name},
                         'invalid atomic row local', 'generated_program_invalid', line=stmt.lineno)
                 local = f'v{len(self.lines)}'
-                self.lines.append(f'int {local} = {value.code};')
-                self.locals[target.id] = Member(local, value.row, value.bounds)
+                ctype = {'f32': 'float', 'i32': 'int'}.get(value.dtype, 'int')
+                self.lines.append(f'{ctype} {local} = {value.code};')
+                self.locals[target.id] = Member(local, value.row, value.bounds, value.dtype)
             else:
                 view = self.row_view(target, 'output')
                 require(value.row and view['position'] not in self.outputs,
@@ -123,13 +198,18 @@ class IndexedAtomics:
 
     def row_view(self, node, mode):
         require(isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
-                and node.value.id in self.views and isinstance(node.slice, ast.Tuple)
-                and len(node.slice.elts) == 2, 'expected an entire atomic row', 'bench_unsupported')
-        row, members = node.slice.elts
+                and node.value.id in self.views and isinstance(node.slice, ast.Tuple),
+                'expected an entire atomic owner row', 'bench_unsupported')
+        indices = node.slice.elts
         view = self.views[node.value.id]
-        require(isinstance(row, ast.Name) and row.id == self.row_name and isinstance(members, ast.Slice)
-                and members.lower is members.upper is members.step is None
-                and view['mode'] == mode and view['shape'] == self.shape,
+        require(len(indices) == len(view['shape']) and len(indices) >= 2,
+                'atomic owner row rank differs from its view', 'generated_program_invalid')
+        row, members = indices[0], indices[1:]
+        require(isinstance(row, ast.Name) and row.id == self.row_name
+                and all(isinstance(member, ast.Slice) and member.lower is member.upper is member.step is None
+                        for member in members)
+                and view['mode'] in ((mode, 'inout') if mode == 'input' else (mode,))
+                and view['shape'] == self.shape,
                 'atomic row access must follow the owner and view direction', 'generated_program_invalid')
         return view
 
@@ -138,6 +218,9 @@ class IndexedAtomics:
 
         if isinstance(node, ast.Name) and node.id in self.locals:
             return self.locals[node.id]
+        if isinstance(node, ast.Name) and node.id in self.views and self.views[node.id].get('kind') == 'scalar':
+            return Member(f'p{self.views[node.id]["position"]}', False,
+                          dtype=self.views[node.id].get('dtype'))
         if isinstance(node, ast.Subscript):
             view = self.row_view(node, 'input')
             return Member(f'p{view["position"]}[linear]', True, view.get('input_range'))
@@ -146,7 +229,7 @@ class IndexedAtomics:
             require(isinstance(owner, ast.Name) and owner.id == self.owner
                     and isinstance(row, ast.Name) and row.id == self.row_name,
                     'column_index must use the atomic row owner', 'generated_program_invalid')
-            return Member('column', True, (0, self.shape[1] - 1))
+            return Member('column', True, (0, __import__('math').prod(self.shape[1:]) - 1))
         if self.call(node, 'cast', 2) and attr(node.args[1], self.namespace, 'i32'):
             literal = node.args[0]
             negative = isinstance(literal, ast.UnaryOp) and isinstance(literal.op, ast.USub)
@@ -154,7 +237,7 @@ class IndexedAtomics:
             if isinstance(operand, ast.Constant) and type(operand.value) is int:
                 value = -operand.value if negative else operand.value
                 require(-(1 << 31) <= value < (1 << 31), 'atomic i32 literal out of range', 'generated_program_invalid')
-                return Member(f'int({value})', False, (value, value))
+                return Member(f'int({value})', False, (value, value), 'i32')
         raise LiftError('bench_unsupported', 'unsupported atomic row operand', line=node.lineno,
                         expression=ast.unparse(node)[:120])
 
@@ -179,8 +262,14 @@ class IndexedAtomics:
                 and node.args[0].id in self.views, 'invalid indexed atomic arguments', 'generated_program_invalid', **location)
         view = self.views[node.args[0].id]
         slot = view['position']
-        require(view['mode'] == 'inout' and len(view['shape']) == 1,
-                'indexed atomics require a rank-one i32 InOut view', 'generated_program_invalid', **location)
+        dtype = view.get('dtype')
+        require(view['mode'] == 'inout' and len(view['shape']) == 1
+                and dtype in {'i32', 'f32'},
+                'formal IntentDSL indexed atomics require a rank-one i32 or f32 InOut view',
+                'dsl_expression_obstacle' if dtype not in {'i32', 'f32'} else 'generated_program_invalid', **location)
+        require(dtype == 'i32' or name == 'atomic_add',
+                'formal IntentDSL exposes FP32 only for atomic_add',
+                'dsl_expression_obstacle', **location)
         require(slot not in self.atomic_targets or self.shape[1] == 1,
                 'multiple atomic operations on one view require a single member per row', 'bench_unsupported', **location)
         key = self.member(node.args[1])
@@ -191,13 +280,16 @@ class IndexedAtomics:
         if name == 'atomic_update':
             return self.update(node.args[2], address)
         operands = [self.member(arg) for arg in node.args[2:]]
-        require(all(not value.row for value in operands), 'atomic update values must be scalar i32',
-                'generated_program_invalid', **location)
+        require(all(not value.row and value.code is not None and value.dtype == dtype for value in operands),
+                f'atomic update values must be scalar {dtype}', 'generated_program_invalid', **location)
         op = host_op if self.cpu else cuda_op
         result = f'v{len(self.lines)}'
         arguments = ', '.join([address, *(value.code for value in operands)])
-        self.lines.append(f'int {result} = {op}({arguments});')
-        return Member(result, True)
+        ctype = 'float' if dtype == 'f32' else 'int'
+        if dtype == 'f32' and name == 'atomic_add':
+            op = 'lift_atomic_add_f32' if self.cpu else 'atomicAdd'
+        self.lines.append(f'{ctype} {result} = {op}({arguments});')
+        return Member(result, True, dtype=dtype)
 
     def update(self, transform, address):
         from .ordered import OrderedKernel
@@ -213,22 +305,19 @@ class IndexedAtomics:
         evaluator = OrderedKernel(self.namespace, None, {}, cpu=self.cpu)
         evaluator.values[old_arg] = (expected, 'i32', None)
         self.check_replacement(transform.body, old_arg)
-        replacement, dtype = evaluator.expression(transform.body)
-        require(dtype == 'i32', 'atomic replacement must be i32', 'generated_program_invalid',
-                line=transform.lineno)
+        replacement, result_dtype = evaluator.expression(transform.body)
+        require(result_dtype == 'i32', 'atomic replacement must be i32', 'generated_program_invalid', line=transform.lineno)
         cas = 'lift_atomic_cas' if self.cpu else 'atomicCAS'
-        self.lines.extend([
-            f'int {result} = 0;', f'int {expected};', 'do {',
+        self.lines.extend([f'int {result} = 0;', f'int {expected};', 'do {',
             f'    {expected} = {result};',
             f'    {result} = {cas}({address}, {expected}, {replacement});',
-            f'}} while ({result} != {expected});',
-        ])
+            f'}} while ({result} != {expected});'])
         return Member(result, True)
 
     def check_replacement(self, node, old_arg):
         if isinstance(node, ast.Call):
             require(self.call(node, 'cast', 2) and not self.member(node).row,
-                    'atomic update constants must use I.cast(literal, I.i32)',
+                    'atomic update constants must use I.cast(literal, target dtype)',
                     'generated_program_invalid', **call_location(node))
             return
         if isinstance(node, ast.Name) and node.id == old_arg:
@@ -249,10 +338,17 @@ class IndexedAtomics:
             self.check_replacement(child, old_arg)
 
     def lower(self):
-        require(self.outputs | self.atomic_targets == {p['position'] for p in self.views.values() if p['mode'] != 'input'},
+        require(self.outputs | self.atomic_targets == {p['position'] for p in self.views.values()
+                                                       if p.get('kind') == 'pointer' and p['mode'] != 'input'},
                 'atomic program must update all observable views', 'generated_program_invalid')
-        size = self.shape[0] * self.shape[1]
-        params = ', '.join(f'int *p{view["position"]}' for view in self.views.values())
+        import math
+        size = math.prod(self.shape)
+        scalar_types = {'i32': 'int', 'u64': 'uint64_t', 'f32': 'float',
+                        'i8': 'int8_t', 'u8': 'uint8_t', 'i64': 'int64_t'}
+        params = ', '.join(
+            f'{scalar_types.get(view["dtype"], "int")} *p{view["position"]}' if view.get('kind') == 'pointer'
+            else f'{scalar_types[view["dtype"]]} p{view["position"]}'
+            for view in sorted(self.views.values(), key=lambda value: value['position']))
         body = '\n'.join(f'        {line}' for line in [f'int column = linear % {self.shape[1]};', *self.lines])
         if self.cpu:
             return (HOST_ATOMICS + f'extern "C" void execute({params}) {{\n'

@@ -17,6 +17,8 @@ all-agents = ["mcp>=2.3,<3", "mini-swe-agent>=2.4,<3"]
 [project.scripts]
 intentlift = "intentlift.cli:main"
 intentlift-agent-mcp = "intentlift.agents.mcp_bridge:main"
+intentlift-nvcc = "intentlift.wrapper:main"
+intentlift-runtime = "intentlift.runtime:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
